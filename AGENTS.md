@@ -41,4 +41,4 @@
 ## OpenSpec
 
 - CLI v1.13.1. Valida con `openspec validate --all`.
-- `estimador-cag` está archivado (2026-11-26) y su spec vive en `openspec/specs/estimations/`. El change activo es `abstraccion-llm`.
+- `estimador-cag` (2026-11-26) y `abstraccion-llm` (2026-11-28) están archivados; sus specs viven en `openspec/specs/estimations/` y `openspec/specs/llm-abstraction/`. No hay change activo.

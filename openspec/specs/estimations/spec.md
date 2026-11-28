@@ -16,54 +16,56 @@ El servicio DEBE (MUST) exponer `GET /health` y responder 200 con el estado, la 
 
 ### Requirement: Estimación desde transcripción
 
-El servicio DEBE (MUST) aceptar `POST /api/v1/estimate` con un cuerpo JSON `{"transcription": "..."}` y devolver la estimación en markdown junto con el modelo, el proveedor y el uso de tokens.
+El servicio DEBE (MUST) aceptar `POST /api/v1/estimate` con un cuerpo JSON `{"transcription": "..."}`, donde la transcripción tenga entre 50 y 50.000 caracteres y contenga al menos un carácter no blanco, y DEBE devolver la estimación en markdown junto con el modelo, el proveedor, el uso de tokens y el coste estimado en USD.
 
 #### Scenario: Transcripción válida
 
-- **WHEN** se envía una transcripción de al menos 50 caracteres
-- **THEN** responde 200 con `estimation`, `model`, `provider` y `usage` (tokens de entrada, salida y total)
+- **WHEN** se envía una transcripción de entre 50 y 50.000 caracteres con contenido real
+- **THEN** responde 200 con `estimation`, `model`, `provider` y `usage` (tokens de entrada, salida, total y `cost_usd`)
+
+#### Scenario: Coste no disponible
+
+- **WHEN** el modelo que responde no está en la tabla de precios de LiteLLM
+- **THEN** responde 200 igualmente y `usage.cost_usd` vale `null`, sin hacer fallar la petición
 
 #### Scenario: Transcripción inválida
 
-- **WHEN** falta la transcripción o tiene menos de 50 caracteres
+- **WHEN** falta la transcripción, tiene menos de 50 caracteres o está formada solo por espacios en blanco
 - **THEN** responde 422 y no se llama al proveedor LLM
 
-### Requirement: Selección de proveedor
+#### Scenario: Transcripción demasiado larga
 
-El servicio DEBE (MUST) seleccionar el proveedor LLM según `LLM_PROVIDER`, admitiendo `openai` y `anthropic`, y DEBE usar el modelo indicado en `LLM_MODEL`.
-
-#### Scenario: Proveedor Anthropic
-
-- **WHEN** `LLM_PROVIDER=anthropic` y existe `ANTHROPIC_API_KEY`
-- **THEN** la estimación se solicita a Anthropic usando `LLM_MODEL`
-
-#### Scenario: Proveedor OpenAI
-
-- **WHEN** `LLM_PROVIDER=openai` y existe `OPENAI_API_KEY`
-- **THEN** la estimación se solicita a OpenAI usando `LLM_MODEL`
-
-#### Scenario: Proveedor no soportado
-
-- **WHEN** `LLM_PROVIDER` no es `openai` ni `anthropic`
-- **THEN** la aplicación no arranca y reporta un error de configuración
-
-### Requirement: Validación de configuración al arrancar
-
-El servicio DEBE (MUST) validar al arrancar que existe la API key del proveedor seleccionado y DEBE fallar con un mensaje claro si falta.
-
-#### Scenario: Falta la clave del proveedor
-
-- **WHEN** `LLM_PROVIDER=anthropic` y `ANTHROPIC_API_KEY` está vacía
-- **THEN** el arranque falla indicando que `ANTHROPIC_API_KEY` es obligatoria
+- **WHEN** la transcripción supera los 50.000 caracteres
+- **THEN** responde 422 indicando el límite y no se llama al proveedor LLM
 
 ### Requirement: Error controlado del LLM
 
-Si la llamada al proveedor LLM falla, el servicio DEBE (MUST) responder 500 con un mensaje de error descriptivo y DEBE registrar el fallo sin exponer secretos.
+Si la llamada al proveedor LLM falla, el servicio DEBE (MUST) responder con un código que distinga la causa, con un mensaje estable que no exponga el mensaje original del proveedor, secretos ni detalles de la petición, y DEBE registrar el fallo completo con proveedor y modelo. La respuesta DEBE (MUST) incluir el identificador de petición para poder cruzar el error con el log.
+
+#### Scenario: Tiempo de espera agotado
+
+- **WHEN** el proveedor no responde dentro del presupuesto de tiempo configurado
+- **THEN** responde 504 con un mensaje genérico y registra el timeout con proveedor y modelo
+
+#### Scenario: Proveedor saturado
+
+- **WHEN** el proveedor responde 429 tras agotar los intentos permitidos
+- **THEN** responde 503 con la cabecera `Retry-After` y registra la saturación
 
 #### Scenario: Fallo del proveedor
 
-- **WHEN** el proveedor devuelve un error o no responde
-- **THEN** responde 500 con un `detail` descriptivo y registra el error con proveedor y modelo
+- **WHEN** el proveedor responde 5xx o falla la conexión tras agotar los intentos permitidos
+- **THEN** responde 502 con un mensaje genérico y registra el error
+
+#### Scenario: Error de configuración o credenciales
+
+- **WHEN** el proveedor rechaza las credenciales o la configuración es inválida
+- **THEN** responde 500 con un mensaje genérico y registra el error completo sin exponer la clave
+
+#### Scenario: Sin filtración del mensaje del proveedor
+
+- **WHEN** se produce cualquier fallo del proveedor
+- **THEN** el campo `detail` de la respuesta no contiene el texto original del proveedor, identificadores de organización ni fragmentos de la petición
 
 ### Requirement: Sin persistencia ni retrieval (CAG)
 
@@ -73,3 +75,22 @@ El servicio DEBE (MUST) ser stateless: no DEBE guardar transcripciones, estimaci
 
 - **WHEN** se envían dos estimaciones distintas
 - **THEN** la segunda no depende de la primera y no se escribe ningún dato en disco ni en base de datos
+
+### Requirement: Identificador de petición
+
+Toda respuesta HTTP del servicio DEBE (MUST) incluir la cabecera `X-Request-ID` con un identificador generado por el servicio, y el mismo valor DEBE (MUST) aparecer en todas las líneas de log de esa petición. El servicio DEBE (MUST NOT) reutilizar un identificador enviado por el cliente.
+
+#### Scenario: Petición sin identificador
+
+- **WHEN** se envía una petición sin la cabecera `X-Request-ID`
+- **THEN** la respuesta incluye un `X-Request-ID` no vacío y los logs de la petición usan ese mismo valor
+
+#### Scenario: Identificador enviado por el cliente
+
+- **WHEN** el cliente envía un `X-Request-ID`
+- **THEN** el servicio genera uno nuevo y no reutiliza el valor recibido
+
+#### Scenario: Respuesta de error controlado
+
+- **WHEN** la petición termina con un error controlado del LLM
+- **THEN** la respuesta incluye `X-Request-ID` y el log del error usa el mismo valor
