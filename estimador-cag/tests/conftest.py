@@ -7,6 +7,11 @@ os.environ["ANTHROPIC_API_KEY"] = "test"
 os.environ["LLM_MODEL"] = "anthropic/claude-haiku-4-5"
 os.environ["APP_ENV"] = "development"
 os.environ["LOG_LEVEL"] = "INFO"
+# Keep cache tests hermetic: the developer's .env may enable/alter these.
+os.environ["CACHE_ENABLED"] = "false"
+os.environ["CACHE_BACKEND"] = "redis"
+os.environ["CACHE_TTL_S"] = "86400"
+os.environ["CACHE_TIMEOUT_MS"] = "100"
 
 
 @pytest.fixture(autouse=True)

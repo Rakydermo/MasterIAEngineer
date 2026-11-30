@@ -5,6 +5,7 @@ from pydantic import Field, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 SUPPORTED_PROVIDERS = ("openai", "anthropic")
+CACHE_BACKENDS = ("redis", "memory")
 
 
 def split_model_id(model: str) -> tuple[str, str]:
@@ -39,6 +40,7 @@ class Settings(BaseSettings):
     REDIS_URL: str = "redis://localhost:6379/0"
     CACHE_TTL_S: int = Field(default=86400, gt=0)
     CACHE_TIMEOUT_MS: int = Field(default=100, gt=0)
+    CACHE_BACKEND: Literal["redis", "memory"] = "redis"
 
     APP_ENV: Literal["development", "staging", "production"] = "development"
     LOG_LEVEL: Literal["DEBUG", "INFO", "WARNING", "ERROR"] = "DEBUG"

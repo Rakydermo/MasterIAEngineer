@@ -29,6 +29,7 @@ _WHITESPACE = re.compile(r"\s+")
 
 _cache_lock = threading.Lock()
 _cache: Cache | None = None
+_memory_cache: "InMemoryCache | None" = None
 
 
 class Cache(Protocol):
@@ -147,19 +148,23 @@ def _build_redis_client(settings: Settings) -> redis.Redis:
 
 def get_cache() -> Cache | None:
     """Return the process-wide cache, or ``None`` when the cache is disabled."""
-    global _cache
+    global _cache, _memory_cache
     settings = get_settings()
     if not settings.CACHE_ENABLED:
         return None
     if _cache is None:
         with _cache_lock:
             if _cache is None:
-                client = _build_redis_client(settings)
-                try:
-                    client.ping()
-                except Exception as exc:
-                    log.warning("cache_unavailable", operation="ping", error=str(exc))
-                _cache = RedisCache(client, settings.CACHE_TTL_S)
+                if settings.CACHE_BACKEND == "memory":
+                    _memory_cache = InMemoryCache(settings.CACHE_TTL_S)
+                    _cache = _memory_cache
+                else:
+                    client = _build_redis_client(settings)
+                    try:
+                        client.ping()
+                    except Exception as exc:
+                        log.warning("cache_unavailable", operation="ping", error=str(exc))
+                    _cache = RedisCache(client, settings.CACHE_TTL_S)
     return _cache
 
 
