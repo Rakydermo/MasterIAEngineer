@@ -1,8 +1,11 @@
+import time
 from typing import Any
 from uuid import uuid4
 
 import structlog
 from starlette.types import Message, Receive, Scope, Send
+
+log = structlog.get_logger()
 
 
 class RequestIDMiddleware:
@@ -22,9 +25,13 @@ class RequestIDMiddleware:
             return
 
         request_id = uuid4().hex
+        started = time.perf_counter()
+        status_code: int | None = None
 
         async def send_with_request_id(message: Message) -> None:
+            nonlocal status_code
             if message["type"] == "http.response.start":
+                status_code = message["status"]
                 headers = [
                     (key, value)
                     for key, value in message.get("headers", [])
@@ -33,6 +40,17 @@ class RequestIDMiddleware:
                 headers.append((b"x-request-id", request_id.encode("ascii")))
                 message = {**message, "headers": headers}
             await send(message)
+            if message["type"] == "http.response.body" and not message.get(
+                "more_body", False
+            ):
+                log.info(
+                    "request_completed",
+                    request_id=request_id,
+                    method=scope["method"],
+                    path=scope["path"],
+                    status_code=status_code,
+                    duration_ms=round((time.perf_counter() - started) * 1000, 1),
+                )
 
         with structlog.contextvars.bound_contextvars(request_id=request_id):
             await self.app(scope, receive, send_with_request_id)

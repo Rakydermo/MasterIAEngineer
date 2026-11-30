@@ -48,7 +48,9 @@ La documentación interactiva queda en `http://127.0.0.1:8000/docs`.
 | `LLM_POOL_TIMEOUT_S` | no | `5` | Timeout de espera de conexión del pool |
 | `LLM_MAX_RETRIES` | no | `0` | Reintentos contra el mismo despliegue; con `0` el fallback es el reintento |
 | `LLM_MAX_CONCURRENCY` | no | `8` | Llamadas simultáneas al proveedor; al superarlo se responde `503` |
-| `CACHE_ENABLED` | no | `false` | Activa el cache exacto de estimaciones en Redis |
+| `LLM_STREAM_MAX_DURATION_S` | no | `LLM_READ_TIMEOUT_S * (despliegues + reintentos)` | Presupuesto total de una petición en streaming; debe ser `> 0` |
+| `CACHE_ENABLED` | no | `false` | Activa el cache exacto de estimaciones |
+| `CACHE_BACKEND` | no | `redis` | `redis` (compartido entre procesos) o `memory` (local al proceso, sin Redis) |
 | `REDIS_URL` | no | `redis://localhost:6379/0` | Conexión a Redis cuando el cache está activo |
 | `CACHE_TTL_S` | no | `86400` | Vida de cada entrada del cache, en segundos |
 | `CACHE_TIMEOUT_MS` | no | `100` | Tiempo máximo de acceso a Redis; al superarlo se actúa como miss |
@@ -61,7 +63,7 @@ El servicio valida al arrancar el prefijo de cada modelo, la clave de cada prove
 
 ## Cache exacto
 
-Con `CACHE_ENABLED=true` el servicio guarda cada estimación en Redis y la reutiliza cuando la petición es idéntica: misma transcripción (ignorando diferencias de espacios), mismo system prompt, mismo `max_tokens`, misma `temperature` y misma lista de despliegues. La clave es un hash de todo eso, así que cambiar los ejemplos CAG o el modelo invalida el cache automáticamente.
+Con `CACHE_ENABLED=true` el servicio guarda cada estimación y la reutiliza cuando la petición es idéntica: misma transcripción (ignorando diferencias de espacios), mismo system prompt, mismo `max_tokens`, misma `temperature` y misma lista de despliegues. La clave es un hash de todo eso, así que cambiar los ejemplos CAG o el modelo invalida el cache automáticamente. El backend por defecto es Redis; con `CACHE_BACKEND=memory` el cache vive solo en el proceso, sin depender de Redis. `.env.example` trae el cache activado con Redis; para arrancar sin Redis pon `CACHE_ENABLED=false` o `CACHE_BACKEND=memory`.
 
 - La llamada fija `temperature=0` para que un hit devuelva el mismo contenido que generaría un miss.
 - Un hit responde `cache_hit: true` con `usage` a cero y `cost_usd: 0.0`; `model` y `provider` son los que generaron la entrada.
@@ -69,6 +71,28 @@ Con `CACHE_ENABLED=true` el servicio guarda cada estimación en Redis y la reuti
 - Si Redis falla o supera `CACHE_TIMEOUT_MS`, el servicio registra `cache_unavailable` y continúa como un miss. Con `CACHE_ENABLED=false` (por defecto) no se consulta Redis y el arranque no depende de él.
 
 Las entradas caducan por `CACHE_TTL_S`; el TTL acota memoria, no frescura, porque cualquier cambio que afecte a la respuesta cambia la clave. En Docker Compose, el servicio `redis` arranca con `maxmemory-policy allkeys-lru`.
+
+Las respuestas truncadas por `max_tokens` (`finish_reason` de longitud) no se almacenan. La versión del formato de cache se elevó a `2`, así que las entradas escritas por versiones anteriores se ignoran.
+
+## Logging y trazabilidad
+
+`APP_ENV=production` emite JSON; el resto de entornos usa consola legible. `LOG_LEVEL` fija el umbral. Todas las líneas llevan `request_id`, el mismo valor de la cabecera `X-Request-ID`, y `timestamp`, `level` y `event`.
+
+Eventos principales:
+
+| Evento | Campos Relevantes |
+| --- | --- |
+| `request_completed` | `method`, `path`, `status_code`, `duration_ms`, `request_id` |
+| `generating_estimation` / `generating_estimation_stream` | `model_alias`, `models`, `max_tokens`, `temperature`, `prompt` |
+| `llm_attempt_started` | `provider`, `model`, `deployment`, `retries`, `fallbacks` |
+| `llm_response_received` | `provider`, `model`, tokens, `cost_usd`, `finish_reason` |
+| `estimation_completed` | `outcome`, `cache_hit`, `duration_ms`, `cache_lookup_ms`, `provider_ms`, tokens, `cost_usd`, `finish_reason`, `complete`, `deployment`, `retries`, `fallback` |
+| `estimation_failed` | `error_type`, `error`, `provider`, `model`, `deployment`, latencias |
+| `estimation_completed` en hit | `cache_hit=true`, `cost_avoided_usd`, `cache_lookup_ms`, sin `provider_ms` |
+
+El campo `prompt` es una huella: roles, longitudes de mensaje, `sha256` del contenido normalizado y versión del system prompt. La transcripción y la estimación **no se escriben en el log**; los logs son datos, no almacenamiento de conversaciones. Los errores de cálculo de coste registran solo el tipo de excepción, porque el mensaje original puede incluir la respuesta literal.
+
+`fallback=true` indica que el despliegue principal falló y respondió otro; `retries` acumula los reintentos de la petición. Si no puede resolverse qué despliegue produjo un fallo, `provider`, `model` y `deployment` valen `unknown`.
 
 ## Endpoints
 
@@ -111,6 +135,65 @@ La transcripción debe tener entre 50 y 50.000 caracteres y contener al menos un
 
 En un hit, `usage` llega a cero (`input_tokens`, `output_tokens`, `total_tokens` y `cost_usd: 0.0`) porque esa petición no consumió tokens.
 
+### `POST /api/v1/estimate/stream`
+
+Entrega la misma estimación de forma progresiva con `Content-Type: text/event-stream`. El cuerpo es el mismo JSON que en `/api/v1/estimate`. Los eventos, en orden, son:
+
+| Evento | `data` | Cuándo |
+|---|---|---|
+| `meta` | `{"cache_hit": false}` (o `true`) | Siempre, antes de cualquier texto |
+| `delta` | fragmento de markdown en texto plano | A medida que el proveedor genera tokens |
+| `done` | `model`, `provider`, `usage`, `cache_hit` | Al terminar correctamente |
+| `error` | `code`, `detail`, `request_id` | Solo si el proveedor falla después del primer `delta` |
+
+`EventSource` no es válido aquí: solo hace GET y no puede enviar la transcripción en el cuerpo. Usa `fetch` con `ReadableStream`:
+
+```javascript
+const response = await fetch('/api/v1/estimate/stream', {
+  method: 'POST',
+  headers: { 'Content-Type': 'application/json' },
+  body: JSON.stringify({ transcription }),
+});
+if (!response.ok) {
+  const problem = await response.json();
+  throw new Error(problem.detail);
+}
+
+const reader = response.body.getReader();
+const decoder = new TextDecoder();
+let buffer = '';
+let estimation = '';
+
+while (true) {
+  const { value, done } = await reader.read();
+  if (done) break;
+  buffer += decoder.decode(value, { stream: true });
+
+  let boundary;
+  while ((boundary = buffer.indexOf('\n\n')) !== -1) {
+    const frame = buffer.slice(0, boundary);
+    buffer = buffer.slice(boundary + 2);
+
+    let event = 'message';
+    const lines = [];
+    for (const line of frame.split('\n')) {
+      if (line.startsWith('event: ')) event = line.slice(7);
+      else if (line.startsWith('data: ')) lines.push(line.slice(6));
+    }
+    const payload = lines.join('\n');
+
+    if (event === 'meta' || event === 'done' || event === 'error') {
+      const data = JSON.parse(payload);
+      if (event === 'error') throw new Error(data.detail);
+    } else if (event === 'delta') {
+      estimation += payload;
+    }
+  }
+}
+```
+
+Antes del primer evento, los fallos siguen siendo HTTP normales (422, 503 con `Retry-After`, 504, 502 o 500). Después, el status ya no puede cambiar y el fallo llega como evento `error`; el texto parcial no se cachea. No se emiten los campos SSE `id` ni `retry`: el servicio es stateless y no puede reanudar un stream.
+
 ### Errores
 
 El campo `detail` es un mensaje fijo: nunca incluye el texto original del proveedor, secretos ni fragmentos de la petición. El detalle completo queda en el log, junto con `X-Request-ID`, proveedor y modelo.
@@ -122,6 +205,28 @@ El campo `detail` es un mensaje fijo: nunca incluye el texto original del provee
 | `502` | El proveedor falla o no se puede conectar | no |
 | `503` | El proveedor limita la tasa o se agota la concurrencia local | sí, `5` |
 | `504` | El proveedor no responde dentro del presupuesto de tiempo | no |
+
+## Interfaz Streamlit
+
+`frontend/` contiene una interfaz web que consume el servicio por HTTP: no importa `app/`, no comparte estado y no envía el historial visible al modelo, porque el servicio es CAG y solo acepta `transcription`.
+
+```bash
+uv sync --group ui
+# Terminal 1: servicio
+uv run uvicorn app.main:app --reload
+# Terminal 2: interfaz
+uv run --group ui streamlit run frontend/app.py
+```
+
+La URL base se lee de `UI_API_BASE_URL` (por defecto `http://127.0.0.1:8000`) y el timeout de lectura de `UI_TIMEOUT_S` (por defecto `300`, holgado para un stream completo).
+
+La barra lateral permite elegir `SSE` (por defecto) o `JSON`. Con `SSE` el markdown aparece fragmento a fragmento; en un acierto de caché llega de una vez, sin simular escritura progresiva. Bajo cada estimación se muestran:
+
+- `HIT` o `MISS` según `cache_hit`, nunca la clave interna de caché.
+- Proveedor, modelo, tokens de entrada y salida, `cost_usd` (o «no disponible» si es nulo) y `request_id`.
+- En un hit, `usage` a cero. Un error durante el stream deja el texto parcial marcado como incompleto y no lo añade al historial.
+
+«Repetir idéntica» reenvía la última transcripción para provocar un hit; la barra lateral acumula peticiones, aciertos, tokens y coste de la sesión. El markdown se puede copiar y descargar como `estimacion.md`.
 
 ## Tests
 
@@ -140,10 +245,12 @@ estimador-cag/
 │   ├── main.py          # FastAPI, CORS, middleware de request id, logging y /health
 │   ├── middleware.py    # X-Request-ID por petición
 │   ├── config.py        # Settings (.env)
-│   ├── routers/         # /api/v1/estimate y mapeo de errores HTTP
+│   ├── routers/         # /api/v1/estimate, /estimate/stream y errores HTTP
 │   ├── services/        # Router de LiteLLM, semáforo, cache exacto y normalización
 │   ├── schemas/         # modelos Pydantic
 │   └── context/         # ejemplos few-shot (CAG)
+├── frontend/            # interfaz Streamlit (grupo `ui`)
+├── docs/                # openapi.json exportado
 ├── tests/
 └── pyproject.toml
 ```

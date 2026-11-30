@@ -79,3 +79,26 @@ def test_cache_defaults_are_disabled() -> None:
 def test_non_positive_cache_value_is_rejected(field: str) -> None:
     with pytest.raises(ValidationError):
         _build(**{field: 0})
+
+
+def test_stream_budget_is_derived_by_default() -> None:
+    settings = _build(LLM_READ_TIMEOUT_S=10)
+
+    assert settings.LLM_STREAM_MAX_DURATION_S == 10
+
+
+def test_stream_budget_with_fallback_and_retries() -> None:
+    settings = _build(
+        LLM_READ_TIMEOUT_S=10,
+        LLM_FALLBACK_MODEL="openai/gpt-4o-mini",
+        OPENAI_API_KEY="test",
+        LLM_MAX_RETRIES=1,
+    )
+
+    assert settings.LLM_STREAM_MAX_DURATION_S == 30
+
+
+@pytest.mark.parametrize("value", [0, -1])
+def test_non_positive_stream_budget_is_rejected(value: int) -> None:
+    with pytest.raises(ValidationError):
+        _build(LLM_STREAM_MAX_DURATION_S=value)

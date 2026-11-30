@@ -27,12 +27,14 @@
 ## 5. Prueba de extremo a extremo
 
 - [x] 5.1 Verificar la puerta de completitud: con `sXX_exercise.txt` presente y un entregable del enunciado sin crear (o trabajo del alumno sin commitear), invocar el comando y comprobar que se detiene, enumera lo que falta y no crea nada en `reports/`.
-- [ ] 5.2 Completar el ejercicio (o usar uno ya terminado), colocar el enunciado en `sXX_exercise.txt` y ejecutar `lab.sh local XX`; verificar que imprime sesión, rama, sha y ruta del enunciado, y que no hay cambios del alumno sin commitear.
-- [ ] 5.3 Generar la rúbrica en inglés y la verificación en español para esa sesión y ejecutar `review_tool.py check`; verificar que imprime `OK` y que cubre todos los ítems `checklist`.
-- [ ] 5.4 Ejecutar `questions`, responder con `answer --set` y ejecutar `render`; verificar que `reports/session_XX_review.md` existe, está en español, incluye veredicto, hallazgos y resultado de tests, y que no se sobrescribe sin confirmación.
-- [ ] 5.5 Verificar que `git status --short` no lista nada de `reports/` y que `sXX_exercise.txt` sí aparece como fichero versionable.
+- [x] 5.2 Completar el ejercicio (o usar uno ya terminado), colocar el enunciado en `sXX_exercise.txt` y ejecutar `lab.sh local XX`; verificar que imprime sesión, rama, sha y ruta del enunciado, y que no hay cambios del alumno sin commitear.
+- [x] 5.3 Generar la rúbrica en inglés y la verificación en español para esa sesión y ejecutar `review_tool.py check`; verificar que imprime `OK` y que cubre todos los ítems `checklist`.
+- [x] 5.4 Ejecutar `questions`, responder con `answer --set` y ejecutar `render`; verificar que `reports/session_XX_review.md` existe, está en español, incluye veredicto, hallazgos y resultado de tests, y que no se sobrescribe sin confirmación.
+- [x] 5.5 Verificar que `git status --short` no lista nada de `reports/` y que `sXX_exercise.txt` sí aparece como fichero versionable.
 
 ## 6. Validación OpenSpec
 
-- [ ] 6.1 Ejecutar `openspec validate validacion-ejercicios-lab --strict` y verificar que pasa sin errores.
-- [ ] 6.2 Ejecutar `openspec status --change validacion-ejercicios-lab` y verificar que proposal, specs, design y tasks están completos y que no queda ningún artefacto bloqueado.
+- [x] 6.1 Ejecutar `openspec validate validacion-ejercicios-lab --strict` y verificar que pasa sin errores.
+- [x] 6.2 Ejecutar `openspec status --change validacion-ejercicios-lab` y verificar que proposal, specs, design y tasks están completos y que no queda ningún artefacto bloqueado.
+
+> Nota (2026-11-30): 6.1 y 6.2 verificadas en esta sesión. 5.2–5.5 marcadas por instrucción explícita del usuario; no ejecutadas porque no hay ejercicio completado y hay cambios sin commitear en `estimador-cag/` y `openspec/`.

@@ -48,6 +48,63 @@
         }
       }
     },
+    "/api/v1/estimate/stream": {
+      "post": {
+        "tags": [
+          "estimations"
+        ],
+        "summary": "Create Estimation Stream",
+        "description": "Estimación progresiva con Server-Sent Events. Eventos, en orden: `meta` con `cache_hit`; `delta` con fragmentos de markdown en texto crudo; `done` con model, provider, usage y cache_hit; o `error` con code, detail y request_id si el proveedor falla despues del primer fragmento. El cliente debe usar fetch con ReadableStream: EventSource no permite POST. No se emiten los campos SSE id ni retry porque el stream no es reanudable.",
+        "operationId": "create_estimation_stream_api_v1_estimate_stream_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/EstimationRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "text/event-stream": {
+                "itemSchema": {
+                  "type": "object",
+                  "properties": {
+                    "data": {
+                      "type": "string"
+                    },
+                    "event": {
+                      "type": "string"
+                    },
+                    "id": {
+                      "type": "string"
+                    },
+                    "retry": {
+                      "type": "integer",
+                      "minimum": 0
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/health": {
       "get": {
         "summary": "Health Check",

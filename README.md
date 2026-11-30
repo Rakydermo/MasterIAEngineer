@@ -1,91 +1,114 @@
-# Estimator CAG - Servicio de Estimacion de Software con IA
+# Estimador CAG — Servicio de estimación de software con IA
 
-Servicio de estimacion de proyectos de software impulsado por IA, utilizando una arquitectura **Cache Augmented Generation (CAG)**.
+API FastAPI que convierte la transcripción de una reunión en una estimación de software en markdown, generada por un LLM. Arquitectura **CAG (Cache-Augmented Generation)**: el contexto son ejemplos estáticos incluidos en el prompt; no hay base de datos vectorial, retrieval ni persistencia de transcripciones. El **cache exacto** opcional reutiliza respuestas ya generadas como optimización, nunca como fuente de contexto.
 
-## Que es CAG y por que lo usamos
+**Documentación completa del servicio, contrato HTTP/SSE y configuración:** [`estimador-cag/README.md`](estimador-cag/README.md).
 
-CAG (Cache Augmented Generation) es un patron de arquitectura donde el contexto relevante se inyecta directamente en el prompt del LLM como texto estatico. En esta fase del proyecto, las estimaciones de referencia se incluyen como ejemplos dentro del prompt del sistema, sin necesidad de una base de datos vectorial ni busqueda semantica.
+## Capacidades actuales
 
-Este enfoque es ideal para empezar porque:
-- Es simple de implementar y depurar
-- No requiere infraestructura adicional (ni embeddings, ni vector stores)
-- Funciona bien cuando el volumen de contexto es manejable (pocos ejemplos)
+| Capacidad | Detalle |
+|---|---|
+| `GET /health` | Estado, versión y entorno |
+| `POST /api/v1/estimate` | Estimación JSON con `estimation`, `model`, `provider`, `usage` (incluido `cost_usd`) y `cache_hit` |
+| `POST /api/v1/estimate/stream` | Estimación progresiva por SSE: `meta` → `delta`* → `done`, o `error` tras el primer fragmento |
+| Abstracción LLM | `litellm.Router` bajo el alias `estimator`, failover ordenado (`order` 1/2), timeouts, reintentos y concurrencia acotada |
+| Cache exacto | Opcional, en Redis o en memoria; clave SHA-256 de mensajes, parámetros y despliegues; fail-open |
+| Trazabilidad | `X-Request-ID` en toda respuesta, logs estructurados con huella del prompt, `finish_reason`, ruta de failover y latencias |
+| Errores | Taxonomía estable: 422, 500, 502, 503 (con `Retry-After`) y 504, sin filtrar mensajes del proveedor |
+| Interfaz web | `frontend/`: Streamlit con modos SSE y JSON, indicador `HIT`/`MISS` y métricas de sesión |
+| Arnés de revisión | Skill `review-exercise` para revisar ejercicios semanales contra su enunciado |
 
-En modulos posteriores del master, este servicio evolucionara a una arquitectura **RAG** (Retrieval Augmented Generation) con base de datos vectorial para manejar un volumen mayor de ejemplos.
+## Puesta en marcha
 
-## Requisitos previos
-
-- **Docker** y **Docker Compose** instalados
-- Una **API key** de OpenAI o Anthropic
-- Python **NO** es necesario localmente — todo se ejecuta dentro del contenedor
-
-## Inicio rapido con Docker (recomendado)
-
-1. Clonar el repositorio y entrar al directorio:
-   ```bash
-   cd estimator-cag
-   ```
-
-2. Copiar el archivo de variables de entorno y configurar las API keys:
-   ```bash
-   cp .env.example .env
-   # Editar .env y poner tu API key real
-   ```
-
-3. Construir y levantar el servicio:
-   ```bash
-   docker compose up --build
-   ```
-
-4. El servicio estara disponible en `http://localhost:8000`
-
-## Alternativa: ejecucion local sin Docker
+Requisitos: Python 3.11+, [uv](https://docs.astral.sh/uv/) y una API key por cada proveedor configurado en `LLM_MODEL` o `LLM_FALLBACK_MODEL`.
 
 ```bash
-uv sync
-# Configurar .env con tus API keys
+cd estimador-cag
+cp .env.example .env          # rellena ANTHROPIC_API_KEY y/u OPENAI_API_KEY
+uv sync --group dev
 uv run uvicorn app.main:app --reload
 ```
 
-## Probar el servicio
+El servicio queda en `http://127.0.0.1:8000`; Swagger UI en `/docs` y ReDoc en `/redoc`.
+
+- El fichero `.env.example` activa el cache (`CACHE_ENABLED=true`) con backend Redis. Para arrancar sin Redis, pon `CACHE_ENABLED=false` o `CACHE_BACKEND=memory`.
+- Con Docker Compose se levanta también Redis con `allkeys-lru`:
+
+  ```bash
+  cd estimador-cag
+  docker compose up --build
+  ```
+
+### Probarlo
 
 ```bash
-curl -X POST http://localhost:8000/api/v1/estimate \
+curl -X POST http://127.0.0.1:8000/api/v1/estimate \
   -H "Content-Type: application/json" \
-  -d '{
-    "transcription": "The client wants to build a mobile app for managing restaurant reservations. They need user registration, a restaurant search with filters by cuisine and location, a real-time reservation system with availability checking, push notifications for reservation confirmations and reminders, and an admin panel for restaurant owners to manage their listings and view analytics."
-  }'
+  -d '{"transcription": "Reunión: el cliente necesita una plataforma web de inventario con alertas de reposición y panel de métricas."}'
 ```
 
-## Estructura del proyecto
+La transcripción debe tener entre 50 y 50.000 caracteres y contenido no blanco. Para ver el streaming, usa `POST /api/v1/estimate/stream` con el mismo cuerpo; el cliente debe usar `fetch` con `ReadableStream` (`EventSource` no permite POST). El ejemplo completo está en el README del servicio.
 
-```
-estimator/
-├── app/
-│   ├── main.py            # Aplicacion FastAPI, health check, CORS
-│   ├── config.py           # Configuracion con Pydantic Settings
-│   ├── routers/
-│   │   └── estimations.py  # Endpoint POST /api/v1/estimate
-│   ├── services/
-│   │   └── llm_service.py  # Logica de negocio, llamadas al LLM
-│   ├── schemas/
-│   │   └── estimation.py   # Modelos Pydantic (request/response)
-│   └── context/
-│       └── examples.py     # Ejemplos de estimacion (contexto CAG)
-├── tests/
-│   └── test_health.py      # Tests basicos
-├── Dockerfile              # Build multi-stage con uv
-├── docker-compose.yml      # Configuracion para desarrollo local
-└── pyproject.toml          # Dependencias y configuracion
+### Interfaz Streamlit
+
+```bash
+cd estimador-cag
+uv sync --group ui
+uv run --group ui streamlit run frontend/app.py
 ```
 
-## Documentacion interactiva
+La UI consume el servicio por HTTP: no importa `app/`, no comparte estado y el historial visible no se envía al modelo. Lee la URL base de `UI_API_BASE_URL` (por defecto `http://127.0.0.1:8000`).
 
-Con el servicio corriendo, accede a la documentacion Swagger UI en:
+### Tests y calidad
 
-- **Swagger UI:** [http://localhost:8000/docs](http://localhost:8000/docs)
-- **ReDoc:** [http://localhost:8000/redoc](http://localhost:8000/redoc)
+```bash
+cd estimador-cag
+uv run pytest
+uv run ruff check .
+```
+
+Los tests son sin red, sin Redis y sin claves reales: mockean el Router y usan un cache en memoria. Desde la raíz, `openspec validate --all` valida la planificación.
+
+## Estructura del repositorio
+
+```text
+.
+├── AGENTS.md                  # Convenciones para agentes
+├── README.md                  # Esta vista general
+├── s03_exercise.txt           # Enunciados de ejercicios (versionados)
+├── estimador-cag/
+│   ├── app/                   # FastAPI: routers, servicios, esquemas, middleware y contexto CAG
+│   ├── frontend/              # Interfaz Streamlit (grupo de dependencias `ui`)
+│   ├── tests/                 # Tests de health, estimación, streaming, cache, errores y UI
+│   ├── docs/openapi.json      # Esquema OpenAPI exportado
+│   ├── pyproject.toml         # Dependencias (`dev`, `ui`) y configuración de ruff/pytest
+│   └── docker-compose.yml     # Servicio + Redis
+├── openspec/                  # Specs canónicas y cambios archivados
+├── reports/                   # Salidas de la revisión de ejercicios (ignorado por git)
+├── .agents/                   # Skills canónicas y helper `lab.sh`
+└── .opencode/, .claude/, .github/, ...   # Copias generadas de skills/comandos
+```
+
+## OpenSpec
+
+`openspec/` es la fuente de planificación. Las skills y comandos `openspec-*` repartidos por `.agents/`, `.claude/`, `.github/`, `.opencode/` y otros directorios son copias generadas: edita `openspec/` o regenera con `openspec update`.
+
+Specs canónicas en `openspec/specs/`: `estimations`, `llm-abstraction`, `streamlit-ui` y `exercise-review`. No hay cambios activos; todos los cambios están archivados en `openspec/changes/archive/`:
+
+| Change | Aporte |
+|---|---|
+| `2026-11-26-estimador-cag` | Servicio base: `/health`, `POST /api/v1/estimate`, contexto CAG y tests |
+| `2026-11-28-abstraccion-llm` | `litellm.Router`, alias lógico, failover, timeouts, concurrencia y taxonomía de errores |
+| `2026-11-30-cache-exacto-redis` | Cache exacto opcional, normalización, `cache_hit` y degradación fail-open |
+| `2026-11-30-streaming-sse-estimaciones` | Endpoint SSE, eventos `meta`/`delta`/`done`/`error` y presupuesto wall-clock |
+| `2026-11-30-trazabilidad-logging-llm` | Huella del prompt, `finish_reason`, ruta de llamada, latencias y `request_completed` |
+| `2026-11-30-ui-streamlit` | Interfaz web SSE/JSON con metadatos, cache visible y métricas de sesión |
+| `2026-11-30-validacion-ejercicios-lab` | Skill `review-exercise`, helper `lab.sh` y salidas en `reports/` |
+
+## Revisión de ejercicios
+
+La skill `review-exercise` genera rúbrica, verificación, preguntas e informe en español. **Solo se ejecuta con orden explícita** y **solo con el ejercicio completo y commiteado**; nunca se inicia por iniciativa propia ni como paso automático de otra tarea. Detalles y reglas de sincronización de la copia canónica en [`AGENTS.md`](AGENTS.md).
 
 ---
 
-> Este proyecto forma parte del **Master en AI Engineering** y servira como base para evolucionar hacia una arquitectura RAG con base de datos vectorial en modulos posteriores.
+Este proyecto forma parte del **Master en AI Engineering** y servirá de base para evolucionar hacia una arquitectura RAG con base de datos vectorial en módulos posteriores.

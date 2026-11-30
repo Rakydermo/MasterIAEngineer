@@ -35,6 +35,8 @@ class Settings(BaseSettings):
     LLM_POOL_TIMEOUT_S: float = Field(default=5, gt=0)
     LLM_MAX_RETRIES: int = Field(default=0, ge=0)
     LLM_MAX_CONCURRENCY: int = Field(default=8, gt=0)
+    # None means "derive from the per-attempt budget"; explicit values must be positive.
+    LLM_STREAM_MAX_DURATION_S: float | None = Field(default=None, gt=0)
 
     CACHE_ENABLED: bool = False
     REDIS_URL: str = "redis://localhost:6379/0"
@@ -69,6 +71,10 @@ class Settings(BaseSettings):
                     f"{provider.upper()}_API_KEY is required for a model with the "
                     f"'{provider}/' prefix"
                 )
+
+        if self.LLM_STREAM_MAX_DURATION_S is None:
+            derived = self.LLM_READ_TIMEOUT_S * (len(models) + self.LLM_MAX_RETRIES)
+            object.__setattr__(self, "LLM_STREAM_MAX_DURATION_S", derived)
         return self
 
     def configured_models(self) -> list[str]:

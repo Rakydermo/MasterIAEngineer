@@ -218,3 +218,150 @@ El servicio DEBE (MUST) impedir el arranque si el modelo configurado no incluye 
 
 - **WHEN** un tiempo máximo, el número de reintentos o el límite de concurrencia tiene un valor negativo o cero donde no corresponde
 - **THEN** el arranque falla con un error de configuración explícito
+
+### Requirement: Invocación en streaming por nombre lógico
+
+La capa de abstracción DEBE (MUST) ofrecer una modalidad de invocación que entregue la respuesta en fragmentos a medida que el proveedor los genera, resolviendo el proveedor únicamente a partir del nombre lógico configurado. Los fragmentos DEBEN (MUST) tener una forma uniforme para cualquier proveedor, sin que el código de negocio seleccione proveedor ni construya clientes por petición. Al agotarse los fragmentos, la capa DEBE (MUST) exponer el modelo físico que respondió, el proveedor, los tokens de entrada, salida y total, y el coste estimado en USD, o `null` cuando no pueda calcularse.
+
+#### Scenario: Resolución del nombre lógico en streaming
+
+- **WHEN** el servicio solicita una estimación en streaming con el nombre lógico configurado
+- **THEN** la llamada se resuelve contra el despliegue configurado sin que el código de negocio mencione proveedor ni modelo físico
+
+#### Scenario: Fragmentos uniformes entre proveedores
+
+- **WHEN** se invoca en streaming primero con un despliegue de un proveedor y después con el de otro
+- **THEN** el código que consume los fragmentos no necesita cambiar y el cierre expone el modelo, el proveedor y el consumo del despliegue que respondió
+
+#### Scenario: Coste desconocido en streaming
+
+- **WHEN** el modelo que responde en streaming no figura en la tabla de precios
+- **THEN** el cierre expone `cost_usd: null` sin hacer fallar la petición
+
+### Requirement: Frontera de failover en streaming
+
+En una invocación en streaming, el failover ordenado entre despliegues DEBE (MUST) aplicarse únicamente mientras no se haya entregado ningún fragmento al cliente. Una vez entregado el primer fragmento, un fallo DEBE (MUST) clasificarse y notificarse sin intentar otro despliegue, de modo que no se retracte ni duplique texto ya emitido.
+
+#### Scenario: Fallo del primario antes del primer fragmento
+
+- **WHEN** el despliegue primario falla en streaming antes de entregar fragmentos y hay un secundario sano
+- **THEN** se intenta el secundario y el cierre identifica al proveedor que respondió
+
+#### Scenario: Fallo del primario después del primer fragmento
+
+- **WHEN** el despliegue primario falla después de haberse entregado al menos un fragmento
+- **THEN** no se intenta el secundario, el fallo se clasifica con la taxonomía normalizada y la petición termina con error
+
+### Requirement: Presupuesto wall-clock del streaming
+
+La duración total de una petición en streaming DEBE (MUST) estar acotada por un presupuesto configurable, con independencia de que el proveedor siga enviando fragmentos. Si se agota el presupuesto, la invocación DEBE (MUST) abortarse, clasificarse como tiempo agotado y liberar la plaza de concurrencia.
+
+#### Scenario: Proveedor que gotea fragmentos
+
+- **WHEN** el proveedor emite fragmentos de forma continua sin superar el tiempo máximo entre fragmentos, pero la petición supera el presupuesto total configurado
+- **THEN** la petición se aborta al alcanzar el presupuesto y el fallo se clasifica como tiempo agotado
+
+#### Scenario: Presupuesto agotado antes del primer fragmento
+
+- **WHEN** se agota el presupuesto total antes de entregar el primer fragmento
+- **THEN** la petición termina con el error HTTP correspondiente a tiempo agotado y no supera el presupuesto total declarado
+
+### Requirement: Concurrencia durante el streaming
+
+Una petición en streaming DEBE (MUST) ocupar una plaza del límite de concurrencia desde antes de la llamada al proveedor hasta el cierre del stream, y DEBE (MUST) liberarla cuando el stream termine con éxito, con error o cuando el cliente se desconecte. Una respuesta servida desde el cache NO DEBE (MUST NOT) ocupar plaza ni ser rechazada por falta de capacidad.
+
+#### Scenario: Plaza ocupada durante la generación
+
+- **WHEN** hay un stream en curso y llega una petición que requiere proveedor cuando el límite de concurrencia está agotado
+- **THEN** la nueva petición se rechaza de inmediato con el error de capacidad normalizado
+
+#### Scenario: Liberación al cerrar el stream
+
+- **WHEN** un stream termina con éxito, con error o se cancela por desconexión del cliente
+- **THEN** la plaza queda disponible para la siguiente petición
+
+#### Scenario: Hit de cache sin plaza
+
+- **WHEN** el límite de concurrencia está agotado y la petición de streaming puede resolverse desde el cache
+- **THEN** la petición se atiende desde el cache sin ser rechazada y sin consumir plaza
+
+### Requirement: Registro de parámetros y huella del prompt
+
+Toda invocación al proveedor DEBE (MUST) registrarse con los parámetros efectivos de generación -- alias de modelo, `max_tokens`, `temperature` y lista ordenada de despliegues -- y con una huella del prompt formada por los roles, la longitud de cada mensaje, un `sha256` del contenido normalizado y la versión del system prompt. El log NO DEBE (MUST NOT) contener la transcripción literal ni la estimación generada literal.
+
+#### Scenario: Llamada con parámetros efectivos
+
+- **WHEN** se invoca al proveedor con una transcripción válida
+- **THEN** el log incluye el alias de modelo, `max_tokens`, `temperature`, la lista ordenada de despliegues y la huella del prompt con roles, longitudes, `sha256` y versión del system prompt
+
+#### Scenario: Sin contenido sensible en el log
+
+- **WHEN** se registran todos los eventos de una petición
+- **THEN** ningún evento contiene la transcripción recibida ni el texto literal de la estimación devuelta
+
+#### Scenario: Huella estable ante variaciones de espacios
+
+- **WHEN** dos peticiones difieran únicamente en espacios en blanco al inicio, al final o entre palabras
+- **THEN** ambas producen la misma huella del prompt
+
+#### Scenario: Cambio del contexto CAG
+
+- **WHEN** cambia el system prompt, los ejemplos de referencia o la versión declarada del prompt
+- **THEN** la huella registrada cambia con respecto a la petición anterior
+
+### Requirement: Registro de finish_reason y truncamiento
+
+Toda respuesta del proveedor DEBE (MUST) registrarse con su `finish_reason`, tanto en la invocación normal como en la de streaming. Cuando el motivo de finalización indique truncamiento por límite de tokens, la respuesta NO DEBE (MUST NOT) considerarse completa para fines de cache y el registro DEBE (MUST) marcarla como incompleta.
+
+#### Scenario: Respuesta completa
+
+- **WHEN** el proveedor termina con un motivo de finalización normal
+- **THEN** el log registra ese `finish_reason` y la respuesta se almacena en cache cuando la cache está habilitada
+
+#### Scenario: Respuesta truncada
+
+- **WHEN** el proveedor termina por haber alcanzado el límite de tokens
+- **THEN** el log registra el truncamiento, la respuesta no se almacena en cache y una petición idéntica posterior vuelve a invocar al proveedor
+
+#### Scenario: Finish reason en streaming
+
+- **WHEN** termina una invocación en streaming
+- **THEN** el evento de cierre registra el `finish_reason` observado y, si indica truncamiento, el texto parcial no se almacena en cache
+
+### Requirement: Trazabilidad de la ruta de la llamada
+
+El log DEBE (MUST) permitir reconstruir la ruta de cada invocación: despliegue intentado, proveedor real de cada intento, número de reintentos realizados, si hubo fallback, y latencia de cada fase -- consulta de cache, llamada al proveedor y duración total. En un hit de cache NO DEBE (MUST NOT) registrarse una fase de proveedor.
+
+#### Scenario: Éxito sin fallback
+
+- **WHEN** responde el despliegue principal sin reintentos
+- **THEN** el log identifica el despliegue intentado, indica `fallback=false` y `retries=0`, e incluye latencia de cache, de proveedor y total
+
+#### Scenario: Fallback entre despliegues
+
+- **WHEN** el despliegue principal falla y responde el de respaldo
+- **THEN** el log registra el intento fallido y el intento que respondió con el proveedor real de cada uno, e indica `fallback=true`
+
+#### Scenario: Reintentos agotados
+
+- **WHEN** se configuran reintentos y se agotan antes de responder
+- **THEN** el log registra el número de reintentos efectivamente realizados junto al resultado final
+
+#### Scenario: Respuesta servida desde cache
+
+- **WHEN** la petición se resuelve desde la cache
+- **THEN** el log incluye latencia de cache y duración total, y no incluye fase de llamada al proveedor
+
+### Requirement: Exactitud del proveedor en el registro de fallos
+
+El registro de un fallo DEBE (MUST) identificar el proveedor, modelo y despliegue que realmente produjeron el error, incluido un despliegue de respaldo, en lugar de atribuirlo por defecto al modelo principal configurado. Si no puede determinarse, el registro DEBE (MUST) indicar explícitamente que el proveedor es desconocido.
+
+#### Scenario: Fallo del despliegue de respaldo
+
+- **WHEN** se agota el despliegue principal y el error final proviene del despliegue de respaldo
+- **THEN** el log de error identifica al proveedor y modelo del despliegue de respaldo como origen del fallo
+
+#### Scenario: Proveedor no determinable
+
+- **WHEN** el error no permita resolver qué despliegue lo produjo
+- **THEN** el log indica el proveedor como desconocido en lugar de imputarlo al principal

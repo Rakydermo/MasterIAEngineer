@@ -10,7 +10,9 @@ from app.services.cache import (
     InMemoryCache,
     RedisCache,
     build_cache_key,
+    canonical_request,
     normalize_transcription,
+    prompt_fingerprint,
     short_cache_key,
 )
 
@@ -111,7 +113,10 @@ def test_redis_cache_stores_versioned_payload_with_ttl() -> None:
 
     key, ttl, raw = client.calls[0]
     assert (key, ttl) == ("key", 90)
-    assert json.loads(raw) == {"v": 1, "estimation": "x"}
+    assert json.loads(raw) == {
+        "v": cache_module.CACHE_PAYLOAD_VERSION,
+        "estimation": "x",
+    }
     assert cache.get("key") == {"estimation": "x"}
 
 
@@ -147,6 +152,18 @@ def test_whitespace_only_differences_share_a_key() -> None:
     second = build_cache_key(_messages("Reunión de equipo"), 4000, 0.0, ["a/b"])
 
     assert first == second
+
+
+def test_canonical_request_and_fingerprint_ignore_only_whitespace() -> None:
+    first = _messages("  Reunión   de equipo ")
+    second = _messages("Reunión de equipo")
+
+    assert canonical_request(first, 4000, 0.0, ["a/b"]) == canonical_request(
+        second, 4000, 0.0, ["a/b"]
+    )
+    assert prompt_fingerprint(first) == prompt_fingerprint(second)
+    assert prompt_fingerprint(first)["message_roles"] == ["system", "user"]
+    assert "Reunión de equipo" not in str(prompt_fingerprint(first))
 
 
 def test_different_transcriptions_have_different_keys() -> None:

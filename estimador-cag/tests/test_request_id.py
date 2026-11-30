@@ -1,8 +1,11 @@
 import structlog
 from fastapi.testclient import TestClient
+from litellm import Router
 from structlog.testing import capture_logs
 
+from app.config import Settings
 from app.main import app
+from app.services import llm_service
 
 FAKE_RESULT = {
     "estimation": "## Estimación de prueba",
@@ -61,3 +64,56 @@ def test_log_request_id_matches_the_response(monkeypatch) -> None:
 
     request_id = response.headers["x-request-id"]
     assert any(event.get("request_id") == request_id for event in logs)
+
+
+def test_request_completed_logs_status_duration_and_request_id() -> None:
+    with TestClient(app) as client:
+        with capture_logs(
+            processors=(structlog.contextvars.merge_contextvars,)
+        ) as logs:
+            ok = client.get("/health")
+            invalid = client.post("/api/v1/estimate", json={"transcription": "short"})
+            missing = client.get("/does-not-exist")
+
+    events = [event for event in logs if event["event"] == "request_completed"]
+    assert [event["status_code"] for event in events] == [200, 422, 404]
+    assert [event["request_id"] for event in events] == [
+        ok.headers["x-request-id"],
+        invalid.headers["x-request-id"],
+        missing.headers["x-request-id"],
+    ]
+    assert all(
+        event["method"] and event["path"] and isinstance(event["duration_ms"], float)
+        for event in events
+    )
+
+
+def test_endpoint_error_log_identifies_the_real_failed_deployment(monkeypatch) -> None:
+    settings = Settings(
+        _env_file=None,
+        LLM_MODEL="anthropic/claude-haiku-4-5",
+        LLM_FALLBACK_MODEL="openai/gpt-4o-mini",
+        ANTHROPIC_API_KEY="test",
+        OPENAI_API_KEY="test",
+    )
+    monkeypatch.setattr(llm_service, "get_settings", lambda: settings)
+    deployments = llm_service._build_model_list(settings)
+    deployments[0]["litellm_params"]["mock_response"] = Exception("primary down")
+    deployments[1]["litellm_params"]["mock_response"] = Exception("secondary SECRET")
+    router = Router(model_list=deployments, num_retries=0, cache_responses=False)
+    monkeypatch.setattr(llm_service, "_get_router", lambda: router)
+
+    with TestClient(app) as client:
+        with capture_logs(
+            processors=(structlog.contextvars.merge_contextvars,)
+        ) as logs:
+            response = client.post(
+                "/api/v1/estimate", json={"transcription": "x" * 60}
+            )
+
+    assert response.status_code == 502
+    assert "SECRET" not in response.text
+    error = next(event for event in logs if event["event"] == "estimation_endpoint_error")
+    assert error["provider"] == "openai"
+    assert error["model"] == "gpt-4o-mini"
+    assert error["request_id"] == response.headers["x-request-id"]
