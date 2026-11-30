@@ -10,6 +10,14 @@ from litellm.router import RetryPolicy
 
 from app.config import Settings, get_settings, split_model_id
 from app.context.examples import ESTIMATION_EXAMPLES, format_examples_for_prompt
+from app.services.cache import (
+    Cache,
+    build_cache_key,
+    get_cache,
+    normalize_transcription,
+    reset_cache_state,
+    short_cache_key,
+)
 
 litellm.telemetry = False
 litellm.suppress_debug_info = True
@@ -19,6 +27,7 @@ log = structlog.get_logger()
 
 MODEL_ALIAS = "estimator"
 MAX_TOKENS = 4000
+TEMPERATURE = 0.0
 
 _state_lock = threading.Lock()
 _router: Router | None = None
@@ -139,6 +148,7 @@ def reset_llm_state() -> None:
     with _state_lock:
         _router = None
         _semaphore = None
+    reset_cache_state()
 
 
 def _call_router(messages: list[dict[str, str]]) -> Any:
@@ -148,6 +158,7 @@ def _call_router(messages: list[dict[str, str]]) -> Any:
             model=MODEL_ALIAS,
             messages=messages,
             max_tokens=MAX_TOKENS,
+            temperature=TEMPERATURE,
         )
     except LLMServiceError:
         raise
@@ -270,6 +281,7 @@ def _normalize_response(response: Any, settings: Settings) -> dict[str, Any]:
             "total_tokens": total_tokens,
             "cost_usd": cost,
         },
+        "cache_hit": False,
     }
     return result
 
@@ -288,20 +300,81 @@ def _log_failure(exc: LLMServiceError, started: float, settings: Settings) -> No
     )
 
 
+def _cache_lookup(cache: Cache, key: str) -> dict[str, Any] | None:
+    """Read the cache, treating any failure as a miss."""
+    try:
+        return cache.get(key)
+    except Exception as exc:
+        log.warning("cache_unavailable", operation="get", error=str(exc))
+        return None
+
+
+def _cache_store(cache: Cache, key: str, result: dict[str, Any]) -> None:
+    """Persist a successful estimation, ignoring cache failures."""
+    entry = {
+        "estimation": result["estimation"],
+        "model": result["model"],
+        "provider": result["provider"],
+        "usage": dict(result["usage"]),
+    }
+    try:
+        cache.set(key, entry)
+    except Exception as exc:
+        log.warning("cache_unavailable", operation="set", error=str(exc))
+
+
+def _cache_hit(cached: dict[str, Any], cache_key: str, started: float) -> dict[str, Any]:
+    """Build the service contract for a response served from the cache."""
+    result = {
+        "estimation": cached["estimation"],
+        "model": cached["model"],
+        "provider": cached["provider"],
+        "usage": {
+            "input_tokens": 0,
+            "output_tokens": 0,
+            "total_tokens": 0,
+            "cost_usd": 0.0,
+        },
+        "cache_hit": True,
+    }
+    log.info(
+        "estimation_completed",
+        outcome="cache_hit",
+        duration_ms=round((time.perf_counter() - started) * 1000, 1),
+        cache_hit=True,
+        cache_key=short_cache_key(cache_key),
+        cost_avoided_usd=cached.get("usage", {}).get("cost_usd"),
+        provider=result["provider"],
+        model=result["model"],
+    )
+    return result
+
+
 def generate_estimation(transcription: str) -> dict:
     """Generate a software estimation from a meeting transcription using the configured LLM."""
     started = time.perf_counter()
     settings = get_settings()
     messages = [
         {"role": "system", "content": build_system_prompt()},
-        {"role": "user", "content": transcription},
+        {"role": "user", "content": normalize_transcription(transcription)},
     ]
+    cache = get_cache()
+    cache_key = (
+        build_cache_key(messages, MAX_TOKENS, TEMPERATURE, settings.configured_models())
+        if cache is not None
+        else None
+    )
 
     log.info(
         "generating_estimation",
         model_alias=MODEL_ALIAS,
         models=settings.configured_models(),
     )
+
+    if cache is not None and cache_key is not None:
+        cached = _cache_lookup(cache, cache_key)
+        if cached is not None:
+            return _cache_hit(cached, cache_key, started)
 
     semaphore = _get_semaphore()
     if not semaphore.acquire(blocking=False):
@@ -317,10 +390,16 @@ def generate_estimation(transcription: str) -> dict:
         semaphore.release()
 
     result = _normalize_response(response, settings)
+    if cache is not None and cache_key is not None:
+        _cache_store(cache, cache_key, result)
+
     log.info(
         "estimation_completed",
         outcome="success",
         duration_ms=round((time.perf_counter() - started) * 1000, 1),
+        cache_hit=False,
+        cache_key=short_cache_key(cache_key) if cache_key is not None else None,
+        cost_avoided_usd=None,
         provider=result["provider"],
         model=result["model"],
         input_tokens=result["usage"]["input_tokens"],

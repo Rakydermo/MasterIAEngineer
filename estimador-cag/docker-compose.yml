@@ -11,5 +11,17 @@ services:
       LLM_MODEL: ${LLM_MODEL}
       APP_ENV: ${APP_ENV}
       LOG_LEVEL: ${LOG_LEVEL}
+      CACHE_ENABLED: ${CACHE_ENABLED:-false}
+      REDIS_URL: ${REDIS_URL:-redis://redis:6379/0}
+      CACHE_TTL_S: ${CACHE_TTL_S:-86400}
+      CACHE_TIMEOUT_MS: ${CACHE_TIMEOUT_MS:-100}
+    depends_on:
+      - redis
     volumes:
       - .:/app
+
+  redis:
+    image: redis:7-alpine
+    command: ['redis-server', '--maxmemory-policy', 'allkeys-lru']
+    ports:
+      - '6379:6379'

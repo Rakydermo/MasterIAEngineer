@@ -9,6 +9,7 @@ from structlog.testing import capture_logs
 
 from app.config import Settings
 from app.services import llm_service
+from app.services.cache import InMemoryCache
 from app.services.llm_service import (
     LLMCapacityError,
     LLMConfigError,
@@ -341,3 +342,149 @@ def test_timeout_is_translated_before_upstream(monkeypatch) -> None:
 
     with pytest.raises(LLMTimeoutError):
         llm_service.generate_estimation(TRANSCRIPTION)
+
+
+class BrokenCache:
+    """Cache that fails on every operation, to exercise the fail-open path."""
+
+    def get(self, key: str):
+        raise ConnectionError("cache down")
+
+    def set(self, key: str, value) -> None:
+        raise ConnectionError("cache down")
+
+
+def _enable_cache(monkeypatch, ttl_s: int = 60) -> InMemoryCache:
+    cache = InMemoryCache(ttl_s=ttl_s)
+    monkeypatch.setattr(llm_service, "get_cache", lambda: cache)
+    return cache
+
+
+def test_provider_call_pins_temperature(monkeypatch) -> None:
+    fake = FakeRouter(response=make_response())
+    monkeypatch.setattr(llm_service, "_get_router", lambda: fake)
+
+    llm_service.generate_estimation(TRANSCRIPTION)
+
+    assert fake.calls[0]["max_tokens"] == 4000
+    assert fake.calls[0]["temperature"] == 0.0
+
+
+def test_second_identical_request_is_served_from_cache(monkeypatch) -> None:
+    monkeypatch.setattr(
+        llm_service.litellm, "completion_cost", lambda completion_response: 0.00042
+    )
+    fake = FakeRouter(response=make_response(content="## Cacheada"))
+    monkeypatch.setattr(llm_service, "_get_router", lambda: fake)
+    _enable_cache(monkeypatch)
+
+    first = llm_service.generate_estimation(TRANSCRIPTION)
+    second = llm_service.generate_estimation(TRANSCRIPTION)
+
+    assert first["cache_hit"] is False
+    assert second["cache_hit"] is True
+    assert second["estimation"] == "## Cacheada"
+    assert second["model"] == first["model"]
+    assert second["provider"] == first["provider"]
+    assert second["usage"] == {
+        "input_tokens": 0,
+        "output_tokens": 0,
+        "total_tokens": 0,
+        "cost_usd": 0.0,
+    }
+    assert len(fake.calls) == 1
+
+
+def test_whitespace_only_differences_are_a_hit(monkeypatch) -> None:
+    fake = FakeRouter(response=make_response())
+    monkeypatch.setattr(llm_service, "_get_router", lambda: fake)
+    _enable_cache(monkeypatch)
+
+    llm_service.generate_estimation(" Reunión   de   equipo sobre   la app ")
+    second = llm_service.generate_estimation("Reunión de equipo sobre la app")
+
+    assert second["cache_hit"] is True
+    assert len(fake.calls) == 1
+
+
+def test_different_transcriptions_are_a_miss(monkeypatch) -> None:
+    fake = FakeRouter(response=make_response())
+    monkeypatch.setattr(llm_service, "_get_router", lambda: fake)
+    _enable_cache(monkeypatch)
+
+    first = llm_service.generate_estimation("proyecto de inventario " + TRANSCRIPTION)
+    second = llm_service.generate_estimation("proyecto inmobiliario " + TRANSCRIPTION)
+
+    assert first["cache_hit"] is False
+    assert second["cache_hit"] is False
+    assert len(fake.calls) == 2
+
+
+def test_cache_hit_does_not_consume_provider_capacity(monkeypatch) -> None:
+    fake = FakeRouter(response=make_response())
+    monkeypatch.setattr(llm_service, "_get_router", lambda: fake)
+    _enable_cache(monkeypatch)
+    llm_service.generate_estimation(TRANSCRIPTION)
+
+    semaphore = threading.BoundedSemaphore(1)
+    semaphore.acquire()
+    monkeypatch.setattr(llm_service, "_get_semaphore", lambda: semaphore)
+    try:
+        result = llm_service.generate_estimation(TRANSCRIPTION)
+    finally:
+        semaphore.release()
+
+    assert result["cache_hit"] is True
+    assert len(fake.calls) == 1
+
+
+def test_cache_failure_falls_back_to_the_provider(monkeypatch) -> None:
+    fake = FakeRouter(response=make_response())
+    monkeypatch.setattr(llm_service, "_get_router", lambda: fake)
+    monkeypatch.setattr(llm_service, "get_cache", lambda: BrokenCache())
+
+    with capture_logs(
+        processors=(structlog.contextvars.merge_contextvars,)
+    ) as logs:
+        result = llm_service.generate_estimation(TRANSCRIPTION)
+
+    assert result["cache_hit"] is False
+    assert len(fake.calls) == 1
+    operations = [
+        event["operation"]
+        for event in logs
+        if event["event"] == "cache_unavailable"
+    ]
+    assert operations == ["get", "set"]
+
+
+def test_cache_logs_carry_hit_marker_key_and_saved_cost(monkeypatch) -> None:
+    monkeypatch.setattr(
+        llm_service.litellm, "completion_cost", lambda completion_response: 0.00042
+    )
+    fake = FakeRouter(response=make_response())
+    monkeypatch.setattr(llm_service, "_get_router", lambda: fake)
+    _enable_cache(monkeypatch)
+    llm_service.generate_estimation(TRANSCRIPTION)
+
+    with capture_logs(
+        processors=(structlog.contextvars.merge_contextvars,)
+    ) as logs:
+        llm_service.generate_estimation(TRANSCRIPTION)
+
+    hit = next(event for event in logs if event["event"] == "estimation_completed")
+    assert hit["cache_hit"] is True
+    assert hit["cache_key"]
+    assert hit["cost_avoided_usd"] == pytest.approx(0.00042)
+
+    with capture_logs(
+        processors=(structlog.contextvars.merge_contextvars,)
+    ) as miss_logs:
+        llm_service.generate_estimation("otra transcripción distinta " + TRANSCRIPTION)
+
+    miss = next(
+        event
+        for event in miss_logs
+        if event["event"] == "estimation_completed"
+    )
+    assert miss["cache_hit"] is False

@@ -13,6 +13,7 @@ dependencies = [
     "openai>=2.20",
     "python-dotenv>=1.0",
     "structlog>=24.0",
+    "redis>=8.2.0",
 ]
 
 [dependency-groups]

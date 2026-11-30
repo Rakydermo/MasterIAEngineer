@@ -39,3 +39,10 @@ class EstimationResponse(BaseModel):
     model: str = Field(..., description="LLM model used")
     provider: str = Field(..., description="LLM provider used")
     usage: TokenUsage
+    cache_hit: bool = Field(
+        default=False,
+        description=(
+            "True when the estimation was served from the cache; usage reports zero "
+            "tokens and zero cost in that case"
+        ),
+    )

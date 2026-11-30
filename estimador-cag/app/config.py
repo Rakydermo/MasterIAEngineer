@@ -35,6 +35,11 @@ class Settings(BaseSettings):
     LLM_MAX_RETRIES: int = Field(default=0, ge=0)
     LLM_MAX_CONCURRENCY: int = Field(default=8, gt=0)
 
+    CACHE_ENABLED: bool = False
+    REDIS_URL: str = "redis://localhost:6379/0"
+    CACHE_TTL_S: int = Field(default=86400, gt=0)
+    CACHE_TIMEOUT_MS: int = Field(default=100, gt=0)
+
     APP_ENV: Literal["development", "staging", "production"] = "development"
     LOG_LEVEL: Literal["DEBUG", "INFO", "WARNING", "ERROR"] = "DEBUG"
 

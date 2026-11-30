@@ -64,3 +64,18 @@ def test_negative_retries_are_rejected() -> None:
 def test_zero_concurrency_is_rejected() -> None:
     with pytest.raises(ValidationError):
         _build(LLM_MAX_CONCURRENCY=0)
+
+
+def test_cache_defaults_are_disabled() -> None:
+    settings = _build()
+
+    assert settings.CACHE_ENABLED is False
+    assert settings.REDIS_URL == "redis://localhost:6379/0"
+    assert settings.CACHE_TTL_S == 86400
+    assert settings.CACHE_TIMEOUT_MS == 100
+
+
+@pytest.mark.parametrize("field", ["CACHE_TTL_S", "CACHE_TIMEOUT_MS"])
+def test_non_positive_cache_value_is_rejected(field: str) -> None:
+    with pytest.raises(ValidationError):
+        _build(**{field: 0})
