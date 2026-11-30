@@ -1,0 +1,220 @@
+{
+  "openapi": "3.1.0",
+  "info": {
+    "title": "Software Estimation CAG Service",
+    "description": "AI-powered software estimation service using Cache Augmented Generation architecture",
+    "version": "0.1.0"
+  },
+  "paths": {
+    "/api/v1/estimate": {
+      "post": {
+        "tags": [
+          "estimations"
+        ],
+        "summary": "Create Estimation",
+        "description": "Receive a meeting transcription and return a software project estimation.",
+        "operationId": "create_estimation_api_v1_estimate_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/EstimationRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/EstimationResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/health": {
+      "get": {
+        "summary": "Health Check",
+        "description": "Return service health status.",
+        "operationId": "health_check_health_get",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "type": "object",
+                  "title": "Response Health Check Health Get"
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  },
+  "components": {
+    "schemas": {
+      "EstimationRequest": {
+        "properties": {
+          "transcription": {
+            "type": "string",
+            "maxLength": 50000,
+            "minLength": 50,
+            "title": "Transcription",
+            "description": "Meeting transcription text"
+          }
+        },
+        "type": "object",
+        "required": [
+          "transcription"
+        ],
+        "title": "EstimationRequest",
+        "description": "Incoming request containing a meeting transcription to estimate."
+      },
+      "EstimationResponse": {
+        "properties": {
+          "estimation": {
+            "type": "string",
+            "title": "Estimation",
+            "description": "Generated software estimation in markdown"
+          },
+          "model": {
+            "type": "string",
+            "title": "Model",
+            "description": "LLM model used"
+          },
+          "provider": {
+            "type": "string",
+            "title": "Provider",
+            "description": "LLM provider used"
+          },
+          "usage": {
+            "$ref": "#/components/schemas/TokenUsage"
+          },
+          "cache_hit": {
+            "type": "boolean",
+            "title": "Cache Hit",
+            "description": "True when the estimation was served from the cache; usage reports zero tokens and zero cost in that case",
+            "default": false
+          }
+        },
+        "type": "object",
+        "required": [
+          "estimation",
+          "model",
+          "provider",
+          "usage"
+        ],
+        "title": "EstimationResponse",
+        "description": "Response containing the generated estimation and metadata."
+      },
+      "HTTPValidationError": {
+        "properties": {
+          "detail": {
+            "items": {
+              "$ref": "#/components/schemas/ValidationError"
+            },
+            "type": "array",
+            "title": "Detail"
+          }
+        },
+        "type": "object",
+        "title": "HTTPValidationError"
+      },
+      "TokenUsage": {
+        "properties": {
+          "input_tokens": {
+            "type": "integer",
+            "title": "Input Tokens"
+          },
+          "output_tokens": {
+            "type": "integer",
+            "title": "Output Tokens"
+          },
+          "total_tokens": {
+            "type": "integer",
+            "title": "Total Tokens"
+          },
+          "cost_usd": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Cost Usd",
+            "description": "Estimated cost in USD; null when the pricing table does not know the model"
+          }
+        },
+        "type": "object",
+        "required": [
+          "input_tokens",
+          "output_tokens",
+          "total_tokens"
+        ],
+        "title": "TokenUsage",
+        "description": "Token consumption details from the LLM call."
+      },
+      "ValidationError": {
+        "properties": {
+          "loc": {
+            "items": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "integer"
+                }
+              ]
+            },
+            "type": "array",
+            "title": "Location"
+          },
+          "msg": {
+            "type": "string",
+            "title": "Message"
+          },
+          "type": {
+            "type": "string",
+            "title": "Error Type"
+          },
+          "input": {
+            "title": "Input"
+          },
+          "ctx": {
+            "type": "object",
+            "title": "Context"
+          }
+        },
+        "type": "object",
+        "required": [
+          "loc",
+          "msg",
+          "type"
+        ],
+        "title": "ValidationError"
+      }
+    }
+  }
+}

@@ -1,0 +1,24 @@
+Sesión 03 — Ejercicio de prueba (sintético)
+
+Este enunciado existe solo para probar el arnés de revisión de este repositorio.
+No es un ejercicio real del máster.
+
+Objetivo
+
+Construir un servicio FastAPI que estime proyectos de software a partir de una
+transcripción, con una capa LLM abstraída del proveedor.
+
+Entregables
+
+1. Servicio FastAPI con `GET /health` y `POST /api/v1/estimate`.
+2. Abstracción LLM con fallback ordenado y errores controlados.
+3. Tests con pytest que no requieran red ni una clave real.
+4. README con las variables de entorno y un ejemplo de respuesta.
+5. Documento `docs/openapi.json` con el esquema OpenAPI exportado.
+
+Criterios de éxito
+
+- Una petición válida devuelve `estimation`, `model`, `provider` y `usage`.
+- Los errores del proveedor se traducen a códigos HTTP estables sin filtrar el mensaje original.
+- Las claves vienen de configuración y nunca del código.
+- La lógica de negocio está separada de la capa de rutas.

@@ -33,3 +33,6 @@ __pycache__
 Thumbs.db
 node_modules/
 /.idea/
+
+# Exercise reviews (local output of the review-exercise skill)
+reports/

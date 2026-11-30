@@ -41,4 +41,14 @@
 ## OpenSpec
 
 - CLI v1.13.1. Valida con `openspec validate --all`.
-- `estimador-cag` (2026-11-26) y `abstraccion-llm` (2026-11-28) están archivados; sus specs viven en `openspec/specs/estimations/` y `openspec/specs/llm-abstraction/`. No hay change activo.
+- `estimador-cag` (2026-11-26) y `abstraccion-llm` (2026-11-28) están archivados; sus specs viven en `openspec/specs/estimations/` y `openspec/specs/llm-abstraction/`. Change activo: `validacion-ejercicios-lab`.
+
+## Revisión de ejercicios
+
+- La skill `review-exercise` revisa el ejercicio semanal contra su enunciado. **Solo se ejecuta con orden explícita** (`/review-exercise session_XX` o petición equivalente) y **solo cuando el ejercicio esté completo y commiteado**. Nunca la inicies por iniciativa propia, como paso automático de otra tarea ni mientras el ejercicio se está construyendo.
+- Requisitos: enunciado en la raíz como `sXX_exercise.txt` (o `sX_exercise.txt`); rama objetivo `session_XX`/`session_X` si existe y, si no, la rama actual; sin cambios sin commitear en `estimador-cag/` ni en `openspec/`.
+- Salidas en `reports/` (ignorado por git): rúbrica, verificación, preguntas e informe `reports/session_XX_review.md`. El enunciado sí se versiona.
+- Copia canónica: `.agents/skills/review-exercise/`. OpenCode descubre `.opencode/skills/review-exercise/`, que debe ser idéntica. Tras cualquier edición de la canónica, sincroniza y compara los dos árboles:
+  - `cp -a .agents/skills/review-exercise/. .opencode/skills/review-exercise/`
+  - Windows: `robocopy .agents\skills\review-exercise .opencode\skills\review-exercise /MIR`
+- Helper: `bash .agents/scripts/lab.sh local|secrets|snapshot ...` (`local` resuelve sesión, rama y enunciado; `secrets` escanea sin imprimir valores; `snapshot` copia lo commiteado sin secretos).
