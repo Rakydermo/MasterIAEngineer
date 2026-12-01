@@ -9,6 +9,8 @@ from fastapi import APIRouter, Depends, HTTPException
 from fastapi.sse import EventSourceResponse, ServerSentEvent
 
 from app.config import Settings, get_settings
+from app.context.examples import ESTIMATION_EXAMPLES
+from app.schemas.context import ContextExample, ContextResponse
 from app.schemas.estimation import EstimationRequest, EstimationResponse, TokenUsage
 from app.schemas.stream import (
     ERROR_DETAILS,
@@ -37,6 +39,7 @@ from app.services.llm_service import (
     LLMUpstreamError,
     _cache_hit,
     _cache_lookup,
+    _elapsed_ms,
     _get_semaphore,
     _route_fields,
     _translate_error,
@@ -90,6 +93,17 @@ def _http_error(exc: LLMServiceError) -> HTTPException:
     )
 
 
+@router.get("/context", response_model=ContextResponse)
+def get_context() -> ContextResponse:
+    """Expose the active CAG prompt and its static examples without calling the LLM."""
+    return ContextResponse(
+        system_prompt=build_system_prompt(),
+        examples=[
+            ContextExample.model_validate(example) for example in ESTIMATION_EXAMPLES
+        ],
+    )
+
+
 @router.post("/estimate", response_model=EstimationResponse)
 def create_estimation(request: EstimationRequest) -> EstimationResponse:
     """Receive a meeting transcription and return a software project estimation."""
@@ -124,6 +138,7 @@ class StreamPreflight:
     """Work resolved before the response headers are committed."""
 
     request_id: str
+    started: float
     settings: Settings
     messages: list[dict[str, str]]
     cache: Cache | None
@@ -136,6 +151,7 @@ class StreamPreflight:
 def stream_preflight(request: EstimationRequest) -> StreamPreflight:
     """Validate, resolve the cache and acquire capacity before streaming starts."""
     request_id = structlog.contextvars.get_contextvars().get("request_id", "unknown")
+    started = time.perf_counter()
     settings = get_settings()
     messages = [
         {"role": "system", "content": build_system_prompt()},
@@ -158,11 +174,12 @@ def stream_preflight(request: EstimationRequest) -> StreamPreflight:
         if cached is not None:
             return StreamPreflight(
                 request_id=request_id,
+                started=started,
                 settings=settings,
                 messages=messages,
                 cache=cache,
                 cache_key=cache_key,
-                cached=_cache_hit(cached, cache_key, time.perf_counter(), cache_lookup_ms),
+                cached=_cache_hit(cached, cache_key, started, cache_lookup_ms),
             )
 
     semaphore = _get_semaphore()
@@ -171,7 +188,14 @@ def stream_preflight(request: EstimationRequest) -> StreamPreflight:
         raise _http_error(LLMCapacityError("LLM concurrency limit reached"))
 
     iterator = open_estimation_stream(
-        messages, settings, cache, cache_key, semaphore, request_id, cache_lookup_ms
+        messages,
+        settings,
+        cache,
+        cache_key,
+        semaphore,
+        request_id,
+        cache_lookup_ms,
+        started,
     )
     try:
         first_event = next(iterator)
@@ -197,6 +221,7 @@ def stream_preflight(request: EstimationRequest) -> StreamPreflight:
 
     return StreamPreflight(
         request_id=request_id,
+        started=started,
         settings=settings,
         messages=messages,
         cache=cache,
@@ -226,6 +251,7 @@ def create_estimation_stream(
                 provider=cached["provider"],
                 usage=TokenUsage(**cached["usage"]),
                 cache_hit=True,
+                duration_ms=_elapsed_ms(preflight.started),
             ).model_dump(),
         )
         return

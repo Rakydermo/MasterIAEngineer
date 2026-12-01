@@ -400,6 +400,16 @@ def _log_failure(
     )
 
 
+def _elapsed_ms(started: float | None) -> float | None:
+    """Return elapsed milliseconds, or None when timing is unavailable."""
+    if started is None:
+        return None
+    try:
+        return round((time.perf_counter() - started) * 1000, 1)
+    except Exception:  # pragma: no cover - perf_counter does not normally fail
+        return None
+
+
 def _cache_lookup(cache: Cache, key: str) -> dict[str, Any] | None:
     """Read the cache, treating any failure as a miss."""
     try:
@@ -441,11 +451,12 @@ def _cache_hit(
             "cost_usd": 0.0,
         },
         "cache_hit": True,
+        "duration_ms": _elapsed_ms(started),
     }
     log.info(
         "estimation_completed",
         outcome="cache_hit",
-        duration_ms=round((time.perf_counter() - started) * 1000, 1),
+        duration_ms=result["duration_ms"],
         cache_hit=True,
         cache_key=short_cache_key(cache_key),
         cost_avoided_usd=cached.get("usage", {}).get("cost_usd"),
@@ -513,13 +524,14 @@ def generate_estimation(transcription: str) -> dict:
     reason = _finish_reason(response)
     complete = not _is_truncated(reason)
     result = _normalize_response(response, settings, reason)
+    result["duration_ms"] = _elapsed_ms(started)
     if cache is not None and cache_key is not None and complete:
         _cache_store(cache, cache_key, result)
 
     log.info(
         "estimation_completed",
         outcome="success",
-        duration_ms=round((time.perf_counter() - started) * 1000, 1),
+        duration_ms=result["duration_ms"],
         cache_hit=False,
         cache_key=short_cache_key(cache_key) if cache_key is not None else None,
         cost_avoided_usd=None,
@@ -606,6 +618,7 @@ def open_estimation_stream(
     semaphore: threading.BoundedSemaphore,
     request_id: str,
     cache_lookup_ms: float | None = None,
+    started: float | None = None,
 ) -> Iterator[StreamEvent]:
     """Yield estimation fragments, then a terminal event, holding a concurrency slot.
 
@@ -614,7 +627,7 @@ def open_estimation_stream(
     so the HTTP layer can still choose a status code; failures afterwards become
     an ``ErrorEvent`` because the response headers are already committed.
     """
-    started = time.perf_counter()
+    started = started if started is not None else time.perf_counter()
     _last_attempt.set(None)
     _attempts.set([])
     deadline = time.monotonic() + settings.LLM_STREAM_MAX_DURATION_S
@@ -676,10 +689,11 @@ def open_estimation_stream(
         if cache is not None and cache_key is not None and complete:
             _cache_store(cache, cache_key, result)
 
+        duration_ms = _elapsed_ms(started)
         log.info(
             "estimation_completed",
             outcome="success",
-            duration_ms=round((time.perf_counter() - started) * 1000, 1),
+            duration_ms=duration_ms,
             cache_hit=False,
             cache_key=short_cache_key(cache_key) if cache_key is not None else None,
             cost_avoided_usd=None,
@@ -701,6 +715,7 @@ def open_estimation_stream(
                 provider=provider,
                 usage=TokenUsage(**usage_payload),
                 cache_hit=False,
+                duration_ms=duration_ms,
             )
         )
     except LLMServiceError as exc:

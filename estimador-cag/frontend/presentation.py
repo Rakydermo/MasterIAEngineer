@@ -23,6 +23,23 @@ def cost_text(cost_usd: float | None) -> str:
     return "no disponible" if cost_usd is None else f"${cost_usd:.6f}"
 
 
+def duration_text(duration_ms: float | None) -> str:
+    """Render the last call latency, or its absence."""
+    return "no disponible" if duration_ms is None else f"{duration_ms:.0f} ms"
+
+
+def last_call_text(last: dict[str, Any] | None) -> str:
+    """Summarize the last completed estimation for the sidebar."""
+    if not last:
+        return "Sin llamadas aún"
+    usage = last.get("usage") or {}
+    return (
+        f"{last.get('provider', '?')}/{last.get('model', '?')} · "
+        f"tokens {usage.get('input_tokens', 0)}/{usage.get('output_tokens', 0)} · "
+        f"tiempo {duration_text(last.get('duration_ms'))}"
+    )
+
+
 def metadata_text(
     *,
     cache_hit: bool | None,

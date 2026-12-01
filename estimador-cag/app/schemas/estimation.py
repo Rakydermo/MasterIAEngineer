@@ -46,3 +46,7 @@ class EstimationResponse(BaseModel):
             "tokens and zero cost in that case"
         ),
     )
+    duration_ms: float | None = Field(
+        default=None,
+        description="Tiempo total medido por el servicio, en milisegundos",
+    )

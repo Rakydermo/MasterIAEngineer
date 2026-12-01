@@ -62,6 +62,7 @@ class DoneEvent:
     provider: str
     usage: dict[str, Any]
     cache_hit: bool
+    duration_ms: float | None = None
 
 
 @dataclass(frozen=True)
@@ -111,6 +112,7 @@ def decode_frame(frame: SSEFrame) -> StreamEvent | None:
             provider=payload["provider"],
             usage=payload["usage"],
             cache_hit=bool(payload.get("cache_hit", False)),
+            duration_ms=payload.get("duration_ms"),
         )
     if frame.event == "error":
         payload = json.loads(frame.data)
@@ -184,3 +186,15 @@ def estimate_json(
     if response.status_code >= 400:
         raise ApiError(_error_detail(response), response.status_code, request_id)
     return response.json(), request_id
+
+
+def fetch_context(base_url: str | None = None, timeout_s: float | None = None) -> dict:
+    """Read the static CAG context exposed by the service, without sending data."""
+    url = base_url or api_base_url()
+    timeout = timeout_s if timeout_s is not None else 10.0
+    with httpx.Client(timeout=timeout) as client:
+        response = client.get(f"{url}/api/v1/context")
+    request_id = response.headers.get("x-request-id")
+    if response.status_code >= 400:
+        raise ApiError(_error_detail(response), response.status_code, request_id)
+    return response.json()

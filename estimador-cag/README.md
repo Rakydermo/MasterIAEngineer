@@ -108,6 +108,23 @@ curl http://127.0.0.1:8000/health
 {"status": "healthy", "version": "0.1.0", "environment": "development"}
 ```
 
+### `GET /api/v1/context`
+
+Devuelve el system prompt activo y los ejemplos estáticos que alimentan el CAG, en solo lectura. No invoca al proveedor, no consume el límite de concurrencia y no consulta la caché.
+
+```bash
+curl http://127.0.0.1:8000/api/v1/context
+```
+
+```json
+{
+  "system_prompt": "You are a senior software consultant ...",
+  "examples": [
+    {"meeting_summary": "Reunión de ejemplo ...", "estimation": "## Estimación de ejemplo ..."}
+  ]
+}
+```
+
 ### `POST /api/v1/estimate`
 
 ```bash
@@ -116,7 +133,7 @@ curl -X POST http://127.0.0.1:8000/api/v1/estimate \
   -d '{"transcription": "Reunión: el cliente necesita una plataforma web de inventario con alertas de reposición y panel de métricas."}'
 ```
 
-La transcripción debe tener entre 50 y 50.000 caracteres y contener al menos un carácter no blanco. La respuesta incluye `estimation` (markdown), `model` (modelo físico que respondió), `provider`, `cache_hit` (si se sirvió desde el cache) y `usage` con los tokens de entrada, salida y total, más `cost_usd`, el coste estimado en USD de esa llamada (`null` si el modelo no está en la tabla de precios).
+La transcripción debe tener entre 50 y 50.000 caracteres y contener al menos un carácter no blanco. La respuesta incluye `estimation` (markdown), `model` (modelo físico que respondió), `provider`, `cache_hit` (si se sirvió desde el cache), `duration_ms` (tiempo total en milisegundos, o `null`) y `usage` con los tokens de entrada, salida y total, más `cost_usd`, el coste estimado en USD de esa llamada (`null` si el modelo no está en la tabla de precios).
 
 ```json
 {
@@ -129,7 +146,8 @@ La transcripción debe tener entre 50 y 50.000 caracteres y contener al menos un
     "total_tokens": 2713,
     "cost_usd": 0.006555
   },
-  "cache_hit": false
+  "cache_hit": false,
+  "duration_ms": 18.4
 }
 ```
 
@@ -143,7 +161,7 @@ Entrega la misma estimación de forma progresiva con `Content-Type: text/event-s
 |---|---|---|
 | `meta` | `{"cache_hit": false}` (o `true`) | Siempre, antes de cualquier texto |
 | `delta` | fragmento de markdown en texto plano | A medida que el proveedor genera tokens |
-| `done` | `model`, `provider`, `usage`, `cache_hit` | Al terminar correctamente |
+| `done` | `model`, `provider`, `usage`, `cache_hit`, `duration_ms` | Al terminar correctamente |
 | `error` | `code`, `detail`, `request_id` | Solo si el proveedor falla después del primer `delta` |
 
 `EventSource` no es válido aquí: solo hace GET y no puede enviar la transcripción en el cuerpo. Usa `fetch` con `ReadableStream`:
@@ -208,17 +226,19 @@ El campo `detail` es un mensaje fijo: nunca incluye el texto original del provee
 
 ## Interfaz Streamlit
 
-`frontend/` contiene una interfaz web que consume el servicio por HTTP: no importa `app/`, no comparte estado y no envía el historial visible al modelo, porque el servicio es CAG y solo acepta `transcription`.
+`streamlit_app.py` es el entry point de la interfaz; `frontend/app.py` sigue siendo válido y ambos llaman a la misma función `render()`. La UI consume el servicio por HTTP: no importa `app/`, no comparte estado y no envía el historial visible al modelo, porque el servicio es CAG y solo acepta `transcription`.
 
 ```bash
 uv sync --group ui
 # Terminal 1: servicio
 uv run uvicorn app.main:app --reload
 # Terminal 2: interfaz
-uv run --group ui streamlit run frontend/app.py
+uv run --group ui streamlit run streamlit_app.py
 ```
 
 La URL base se lee de `UI_API_BASE_URL` (por defecto `http://127.0.0.1:8000`) y el timeout de lectura de `UI_TIMEOUT_S` (por defecto `300`, holgado para un stream completo).
+
+La transcripción se introduce con `st.chat_input` y el historial conserva los turnos `user` y `assistant`. La barra lateral muestra, en solo lectura, el system prompt y los ejemplos obtenidos de `GET /api/v1/context`, y las métricas de la última llamada (modelo, tokens de entrada/salida y tiempo). Si el contexto no está disponible, la interfaz lo indica sin bloquear los envíos.
 
 La barra lateral permite elegir `SSE` (por defecto) o `JSON`. Con `SSE` el markdown aparece fragmento a fragmento; en un acierto de caché llega de una vez, sin simular escritura progresiva. Bajo cada estimación se muestran:
 
@@ -232,10 +252,11 @@ La barra lateral permite elegir `SSE` (por defecto) o `JSON`. Con `SSE` el markd
 
 ```bash
 uv run pytest
+uv run --group dev --group ui pytest
 uv run ruff check .
 ```
 
-Los tests no llaman a ningún proveedor real ni necesitan Redis: mockean el Router con `mock_response` para verificar el failover por `order` y usan un cache en memoria. Cubren `/health`, el contrato de estimación, la validación 422, el mapeo de errores, el semáforo, la resolución de proveedor, los logs, `X-Request-ID` y el cache exacto (hit, miss, expiración, clave y fail-open).
+Los tests de la interfaz usan `AppTest` y necesitan el grupo `ui`. El resto no llama a ningún proveedor real ni necesita Redis: mockean el Router con `mock_response` para verificar el failover por `order` y usan un cache en memoria. Cubren `/health`, el contrato de estimación, la validación 422, el mapeo de errores, el semáforo, la resolución de proveedor, los logs, `X-Request-ID` y el cache exacto (hit, miss, expiración, clave y fail-open).
 
 ## Estructura
 
@@ -249,6 +270,7 @@ estimador-cag/
 │   ├── services/        # Router de LiteLLM, semáforo, cache exacto y normalización
 │   ├── schemas/         # modelos Pydantic
 │   └── context/         # ejemplos few-shot (CAG)
+├── streamlit_app.py     # entry point de la interfaz Streamlit
 ├── frontend/            # interfaz Streamlit (grupo `ui`)
 ├── docs/                # openapi.json exportado
 ├── tests/

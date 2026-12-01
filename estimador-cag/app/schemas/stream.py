@@ -41,6 +41,7 @@ class StreamDone(BaseModel):
     provider: str
     usage: TokenUsage
     cache_hit: bool = False
+    duration_ms: float | None = None
 
 
 class StreamError(BaseModel):

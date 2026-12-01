@@ -391,6 +391,7 @@ def test_stream_returns_meta_delta_and_done_in_order(monkeypatch) -> None:
     done = json.loads(events[3]["data"])
     assert done["usage"]["input_tokens"] == 0
     assert done["cache_hit"] is False
+    assert isinstance(done["duration_ms"], float) and done["duration_ms"] >= 0
     assert "id:" not in response.text and "retry:" not in response.text
     assert semaphore.acquire(blocking=False) is True
     semaphore.release()
@@ -490,6 +491,7 @@ def test_cache_hit_streams_one_delta_and_releases_no_capacity(monkeypatch) -> No
     assert events[1]["data"] == "## Estimación cacheada"
     done = json.loads(events[2]["data"])
     assert done["cache_hit"] is True
+    assert isinstance(done["duration_ms"], float) and done["duration_ms"] >= 0
     assert done["usage"] == {
         "input_tokens": 0,
         "output_tokens": 0,

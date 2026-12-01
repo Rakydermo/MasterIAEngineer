@@ -15,13 +15,16 @@ from frontend.client import (
     api_base_url,
     decode_frame,
     estimate_json,
+    fetch_context,
     iter_sse_frames,
 )
 from frontend.presentation import (
     DEFAULT_MODE,
     MODES,
     cache_badge,
+    duration_text,
     is_complete,
+    last_call_text,
     metadata_text,
     new_metrics,
     record_estimation,
@@ -88,6 +91,10 @@ class FakeClient:
 
     def post(self, url: str, json: dict) -> FakeResponse:
         self.calls.append(("POST", url, json))
+        return self.response
+
+    def get(self, url: str) -> FakeResponse:
+        self.calls.append(("GET", url, None))
         return self.response
 
 
@@ -306,3 +313,52 @@ def test_metrics_accumulate_without_sending_history() -> None:
         "cost_usd": 0.1,
     }
     assert request_payload("otra transcripción") == {"transcription": "otra transcripción"}
+
+
+def test_fetch_context_uses_get_and_returns_the_body(monkeypatch) -> None:
+    body = {"system_prompt": "S", "examples": []}
+    calls: list[tuple] = []
+    monkeypatch.setattr(
+        client.httpx, "Client", lambda **_: FakeClient(FakeResponse(body=body), calls)
+    )
+
+    assert fetch_context("http://svc") == body
+    assert calls == [("GET", "http://svc/api/v1/context", None)]
+
+
+def test_fetch_context_raises_api_error(monkeypatch) -> None:
+    response = FakeResponse(status_code=500, body={"detail": "Fallo"})
+    monkeypatch.setattr(client.httpx, "Client", lambda **_: FakeClient(response, []))
+
+    with pytest.raises(ApiError) as raised:
+        fetch_context("http://svc")
+
+    assert raised.value.status_code == 500
+    assert raised.value.detail == "Fallo"
+
+
+def test_done_event_keeps_optional_duration() -> None:
+    payload = json.loads(DONE_DATA)
+    payload["duration_ms"] = 9.5
+    done = decode_frame(client.SSEFrame("done", json.dumps(payload)))
+
+    assert done.duration_ms == 9.5
+    assert decode_frame(client.SSEFrame("done", DONE_DATA)).duration_ms is None
+
+
+def test_duration_and_last_call_text() -> None:
+    assert duration_text(None) == "no disponible"
+    assert duration_text(10.0) == "10 ms"
+    assert last_call_text(None) == "Sin llamadas aún"
+
+    text = last_call_text(
+        {
+            "model": "m",
+            "provider": "anthropic",
+            "usage": {"input_tokens": 3, "output_tokens": 5},
+            "duration_ms": 10.0,
+        }
+    )
+    assert "anthropic/m" in text
+    assert "tokens 3/5" in text
+    assert "10 ms" in text
