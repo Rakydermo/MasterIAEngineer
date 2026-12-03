@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+import hashlib
+import re
 from typing import Any
 
 DEFAULT_MODE = "SSE"
 MODES = ("SSE", "JSON")
+_WHITESPACE = re.compile(r"\s+")
 
 
 def request_payload(transcription: str) -> dict[str, str]:
@@ -40,6 +43,74 @@ def last_call_text(last: dict[str, Any] | None) -> str:
     )
 
 
+def normalize_transcription(text: str) -> str:
+    """Collapse whitespace exactly as the service does, for a local id only."""
+    return _WHITESPACE.sub(" ", text).strip()
+
+
+def local_entry_id(transcription: str) -> str:
+    """Return a short local identifier; it is NOT the service cache key."""
+    digest = hashlib.sha256(normalize_transcription(transcription).encode("utf-8"))
+    return digest.hexdigest()[:12]
+
+
+def title_from_estimation(text: str) -> str:
+    """Use the H2 heading required by the system prompt as the entry title."""
+    for line in text.splitlines():
+        stripped = line.strip()
+        if stripped.startswith("## "):
+            return stripped[3:].strip() or "Estimación sin título"
+    return "Estimación sin título"
+
+
+def replay_badge(cache_hit: bool) -> str:
+    """Mark a regenerated answer as cached only when the service says so."""
+    return ":material/bolt: Caché" if cache_hit else "Sin caché"
+
+
+def cache_entry_text(entry: dict[str, Any]) -> str:
+    """Render one panel entry without exposing any service cache key."""
+    usage = entry.get("usage") or {}
+    input_tokens = int(usage.get("input_tokens", 0) or 0)
+    output_tokens = int(usage.get("output_tokens", 0) or 0)
+    return (
+        f"{entry.get('created_at') or 'fecha desconocida'} · "
+        f"id `{entry['id']}` · tokens {input_tokens}/{output_tokens} · "
+        f"coste {cost_text(usage.get('cost_usd'))}"
+    )
+
+
+def cache_entries(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Derive reusable entries from complete user/assistant pairs in the session."""
+    entries: list[dict[str, Any]] = []
+    index = 0
+    while index < len(messages):
+        user = messages[index]
+        assistant = messages[index + 1] if index + 1 < len(messages) else None
+        if (
+            user.get("role") == "user"
+            and assistant is not None
+            and assistant.get("role") == "assistant"
+            and assistant.get("complete", True)
+            and user.get("text")
+            and assistant.get("text")
+        ):
+            transcription = user["text"]
+            entries.append(
+                {
+                    "id": local_entry_id(transcription),
+                    "transcription": transcription,
+                    "title": title_from_estimation(assistant["text"]),
+                    "created_at": assistant.get("created_at"),
+                    "usage": dict(assistant.get("usage") or {}),
+                }
+            )
+            index += 2
+        else:
+            index += 1
+    return entries
+
+
 def metadata_text(
     *,
     cache_hit: bool | None,
@@ -47,12 +118,14 @@ def metadata_text(
     provider: str,
     usage: dict[str, Any],
     request_id: str | None,
+    badge: str | None = None,
 ) -> str:
     """Build the metadata caption shown under every estimation."""
     input_tokens = usage.get("input_tokens", 0)
     output_tokens = usage.get("output_tokens", 0)
+    badge_text = badge if badge is not None else cache_badge(cache_hit)
     return (
-        f"**{cache_badge(cache_hit)}** · {provider}/{model} · "
+        f"**{badge_text}** · {provider}/{model} · "
         f"tokens {input_tokens}/{output_tokens} · "
         f"coste {cost_text(usage.get('cost_usd'))} · "
         f"request_id `{request_id or 'desconocido'}`"

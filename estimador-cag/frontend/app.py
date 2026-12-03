@@ -6,6 +6,7 @@ The old entry point, frontend/app.py, remains valid and calls the same render().
 
 from __future__ import annotations
 
+from datetime import datetime
 from typing import Any
 
 import streamlit as st
@@ -20,12 +21,27 @@ from frontend.client import (
 from frontend.presentation import (
     DEFAULT_MODE,
     MODES,
+    cache_entries,
+    cache_entry_text,
     is_complete,
     last_call_text,
     metadata_text,
     new_metrics,
     record_estimation,
+    replay_badge,
 )
+
+_PANEL_CSS = """
+<style>
+div.st-key-cache_panel {
+  animation: cache-panel-slide 200ms ease-out;
+}
+@keyframes cache-panel-slide {
+  from { opacity: 0; transform: translateX(12px); }
+  to { opacity: 1; transform: translateX(0); }
+}
+</style>
+"""
 
 
 @st.cache_data(show_spinner=False, ttl=3600)
@@ -41,6 +57,7 @@ def _init_state() -> None:
     st.session_state.setdefault("metrics", new_metrics())
     st.session_state.setdefault("last_transcription", None)
     st.session_state.setdefault("last_call", None)
+    st.session_state.setdefault("cache_panel_open", False)
 
 
 def _render_context() -> None:
@@ -105,7 +122,29 @@ def _render_history() -> None:
                 st.caption(message["metadata"])
 
 
-def _estimate(transcription: str) -> dict[str, Any]:
+def _render_cache_panel() -> None:
+    """List reusable estimations from this browser session only."""
+    with st.container(border=True, key="cache_panel"):
+        st.subheader("Entradas en caché")
+        st.caption("Historial de esta sesión; no consulta la caché del servidor.")
+        entries = cache_entries(st.session_state.messages)
+        if not entries:
+            st.caption("Aún no hay estimaciones en caché")
+            return
+        for position, entry in enumerate(entries):
+            with st.container(border=True):
+                st.markdown(f"**{entry['title']}**")
+                st.caption(cache_entry_text(entry))
+                if st.button(
+                    "Regenerar",
+                    key=f"cache_replay_{position}_{entry['id']}",
+                    icon=":material/play_arrow:",
+                    width="stretch",
+                ):
+                    st.session_state.pending_replay = entry["transcription"]
+
+
+def _estimate(transcription: str, *, from_replay: bool = False) -> dict[str, Any]:
     """Send one independent request and return the visible result and its metadata."""
     text: str | None = None
     caption = ""
@@ -116,6 +155,7 @@ def _estimate(transcription: str) -> dict[str, Any]:
     duration_ms: float | None = None
     complete = False
     session: StreamSession | None = None
+    badge = replay_badge(cache_hit) if from_replay else None
 
     if st.session_state.mode == "SSE":
         session = StreamSession(transcription=transcription)
@@ -135,6 +175,7 @@ def _estimate(transcription: str) -> dict[str, Any]:
                     cache_hit = (
                         session.meta.cache_hit if session.meta is not None else False
                     )
+                    badge = replay_badge(cache_hit) if from_replay else None
                     usage = session.done.usage if session.done is not None else {}
                     model = session.done.model if session.done is not None else "?"
                     provider = session.done.provider if session.done is not None else "?"
@@ -147,6 +188,7 @@ def _estimate(transcription: str) -> dict[str, Any]:
                         provider=provider,
                         usage=usage,
                         request_id=session.request_id,
+                        badge=badge,
                     )
                     st.caption(caption)
                     complete = is_complete(
@@ -168,6 +210,7 @@ def _estimate(transcription: str) -> dict[str, Any]:
                 model = body["model"]
                 provider = body["provider"]
                 cache_hit = body.get("cache_hit", False)
+                badge = replay_badge(cache_hit) if from_replay else None
                 duration_ms = body.get("duration_ms")
                 caption = metadata_text(
                     cache_hit=cache_hit,
@@ -175,9 +218,13 @@ def _estimate(transcription: str) -> dict[str, Any]:
                     provider=provider,
                     usage=usage,
                     request_id=request_id,
+                    badge=badge,
                 )
                 st.caption(caption)
                 complete = True
+
+    if from_replay and text is not None and not cache_hit:
+        st.warning("La entrada ya no estaba en caché; se generó de nuevo.")
 
     if text:
         with st.expander("Ver y copiar markdown"):
@@ -210,50 +257,94 @@ def render() -> None:
     st.caption("Cada envío es una petición nueva; el historial no se envía al modelo.")
 
     replay = _render_sidebar()
-    _render_history()
+    st.html(_PANEL_CSS)
 
-    prompt = st.chat_input(
-        "Pega aquí la transcripción de la reunión",
-        key="chat_input",
-        submit_mode="disable",
-    )
-    transcription: str | None = None
-    if prompt is not None:
-        if prompt.strip():
-            transcription = prompt
-            st.session_state.messages.append({"role": "user", "text": prompt})
-            with st.chat_message("user"):
-                st.markdown(prompt)
+    _, toggle_column = st.columns([1, 0.08], gap="small")
+    with toggle_column:
+        if st.button(
+            "Panel de caché",
+            key="cache_panel_toggle",
+            icon=(
+                ":material/list_alt:"
+                if not st.session_state.cache_panel_open
+                else ":material/close:"
+            ),
+            help="Mostrar u ocultar el panel de entradas de la sesión",
+        ):
+            st.session_state.cache_panel_open = not st.session_state.cache_panel_open
+
+    panel_open = st.session_state.cache_panel_open
+    if panel_open:
+        chat_column, panel_column = st.columns([4, 1.2], gap="small")
+        with panel_column:
+            _render_cache_panel()
+    else:
+        chat_column = st.container()
+
+    with chat_column:
+        _render_history()
+        prompt = st.chat_input(
+            "Pega aquí la transcripción de la reunión",
+            key="chat_input",
+            submit_mode="disable",
+        )
+
+        pending = st.session_state.get("pending_replay")
+        if pending is not None:
+            del st.session_state["pending_replay"]
+            transcription: str | None = pending
+            from_replay = True
         else:
-            st.warning("Escribe una transcripción antes de enviar.")
-    elif replay and st.session_state.last_transcription:
-        transcription = st.session_state.last_transcription
-        st.session_state.messages.append({"role": "user", "text": transcription})
-        with st.chat_message("user"):
-            st.markdown(transcription)
+            from_replay = False
+            transcription = None
+            if prompt is not None:
+                if prompt.strip():
+                    transcription = prompt
+                    st.session_state.messages.append({"role": "user", "text": prompt})
+                    with st.chat_message("user"):
+                        st.markdown(prompt)
+                else:
+                    st.warning("Escribe una transcripción antes de enviar.")
+            elif replay and st.session_state.last_transcription:
+                transcription = st.session_state.last_transcription
+                st.session_state.messages.append(
+                    {"role": "user", "text": transcription}
+                )
+                with st.chat_message("user"):
+                    st.markdown(transcription)
 
-    if transcription:
-        result = _estimate(transcription)
-        if result["text"] and result["complete"]:
-            st.session_state.messages.append(
-                {
-                    "role": "assistant",
-                    "text": result["text"],
-                    "metadata": result["caption"],
+        if pending is not None and transcription is not None:
+            st.session_state.messages.append({"role": "user", "text": transcription})
+            with st.chat_message("user"):
+                st.markdown(transcription)
+
+        if transcription:
+            result = _estimate(transcription, from_replay=from_replay)
+            if result["text"] and result["complete"]:
+                st.session_state.messages.append(
+                    {
+                        "role": "assistant",
+                        "text": result["text"],
+                        "metadata": result["caption"],
+                        "usage": result["usage"],
+                        "created_at": datetime.now().astimezone().isoformat(
+                            timespec="seconds"
+                        ),
+                        "complete": True,
+                    }
+                )
+                st.session_state.metrics = record_estimation(
+                    st.session_state.metrics,
+                    cache_hit=result["cache_hit"],
+                    usage=result["usage"],
+                )
+                st.session_state.last_transcription = transcription
+                st.session_state.last_call = {
+                    "model": result["model"],
+                    "provider": result["provider"],
+                    "usage": result["usage"],
+                    "duration_ms": result["duration_ms"],
                 }
-            )
-            st.session_state.metrics = record_estimation(
-                st.session_state.metrics,
-                cache_hit=result["cache_hit"],
-                usage=result["usage"],
-            )
-            st.session_state.last_transcription = transcription
-            st.session_state.last_call = {
-                "model": result["model"],
-                "provider": result["provider"],
-                "usage": result["usage"],
-                "duration_ms": result["duration_ms"],
-            }
 
 
 if __name__ == "__main__":
