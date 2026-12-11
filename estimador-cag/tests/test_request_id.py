@@ -6,14 +6,14 @@ from structlog.testing import capture_logs
 from app.config import Settings
 from app.main import app
 from app.services import llm_service
-from tests.helpers import make_payload
+from tests.helpers import VALID_RESULT, make_payload
 
 FAKE_RESULT = {
-    "estimation": "## Estimación de prueba",
+    "result": VALID_RESULT,
     "model": "test-model",
     "provider": "anthropic",
     "usage": {"input_tokens": 10, "output_tokens": 20, "total_tokens": 30},
-    "prompt_version": "v1",
+    "prompt_version": "v2",
 }
 
 

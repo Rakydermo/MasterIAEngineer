@@ -80,25 +80,25 @@ def test_in_memory_cache_hit_and_miss() -> None:
 
     assert cache.get("missing") is None
 
-    cache.set("missing", {"estimation": "x"})
+    cache.set("missing", {"result": "x"})
 
-    assert cache.get("missing") == {"estimation": "x"}
+    assert cache.get("missing") == {"result": "x"}
 
 
 def test_in_memory_cache_expires_entries() -> None:
     cache = InMemoryCache(ttl_s=0)
-    cache.set("key", {"estimation": "x"})
+    cache.set("key", {"result": "x"})
 
     assert cache.get("key") is None
 
 
 def test_in_memory_cache_returns_a_copy() -> None:
     cache = InMemoryCache(ttl_s=60)
-    value = {"estimation": "x"}
+    value = {"result": "x"}
     cache.set("key", value)
-    value["estimation"] = "mutated"
+    value["result"] = "mutated"
 
-    assert cache.get("key") == {"estimation": "x"}
+    assert cache.get("key") == {"result": "x"}
 
 
 def test_redis_cache_returns_none_on_miss() -> None:
@@ -109,20 +109,20 @@ def test_redis_cache_stores_versioned_payload_with_ttl() -> None:
     client = FakeRedis()
     cache = RedisCache(client, ttl_s=90)
 
-    cache.set("key", {"estimation": "x"})
+    cache.set("key", {"result": "x"})
 
     key, ttl, raw = client.calls[0]
     assert (key, ttl) == ("key", 90)
     assert json.loads(raw) == {
         "v": cache_module.CACHE_PAYLOAD_VERSION,
-        "estimation": "x",
+        "result": "x",
     }
-    assert cache.get("key") == {"estimation": "x"}
+    assert cache.get("key") == {"result": "x"}
 
 
 def test_redis_cache_rejects_other_payload_versions() -> None:
     client = FakeRedis()
-    client.data["key"] = json.dumps({"v": 999, "estimation": "x"})
+    client.data["key"] = json.dumps({"v": 999, "result": "x"})
 
     assert RedisCache(client, ttl_s=60).get("key") is None
 
@@ -132,7 +132,7 @@ def test_cache_key_is_deterministic() -> None:
     second = build_cache_key(_messages("hola mundo"), 4000, 0.0, ["anthropic/model"], "v1")
 
     assert first == second
-    assert first.startswith("estimation:v1:")
+    assert first.startswith("estimation:v2:")
 
 
 def test_cache_key_changes_with_every_input() -> None:
@@ -182,8 +182,23 @@ def test_prompt_version_changes_the_key_and_the_fingerprint() -> None:
     assert prompt_fingerprint(messages, "v1")["prompt_version"] == "v1"
 
 
+def test_result_schema_version_changes_the_key() -> None:
+    messages = _messages("proyecto de prueba")
+
+    first = build_cache_key(messages, 4000, 0.0, ["a/b"], "v2")
+    second = build_cache_key(
+        messages, 4000, 0.0, ["a/b"], "v2", result_schema_version="v2"
+    )
+    other_format = build_cache_key(
+        messages, 4000, 0.0, ["a/b"], "v2", response_format="other"
+    )
+
+    assert first != second
+    assert first != other_format
+
+
 def test_short_cache_key_keeps_only_the_digest() -> None:
-    key = "estimation:v1:" + "a" * 64
+    key = "estimation:v2:" + "a" * 64
 
     assert short_cache_key(key) == "a" * 12
 

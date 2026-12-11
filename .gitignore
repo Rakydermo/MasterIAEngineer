@@ -36,3 +36,4 @@ node_modules/
 
 # Exercise reviews (local output of the review-exercise skill)
 reports/
+/estimador-cag/debug.py

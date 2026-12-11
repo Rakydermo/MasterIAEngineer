@@ -10,27 +10,13 @@ from app import prompts
 from app.prompts import loader
 from app.schemas.estimation import (
     DetailLevel,
-    EstimationRequest,
     OutputFormat,
-    ProjectType,
 )
-
-DESCRIPTION = "A web platform for managing warehouse inventory with alerts"
-
-
-def make_request(**overrides) -> EstimationRequest:
-    values = {
-        "description": DESCRIPTION,
-        "project_type": ProjectType.WEB_SAAS,
-        "detail_level": DetailLevel.MEDIUM,
-        "output_format": OutputFormat.PHASES_TABLE,
-    }
-    values.update(overrides)
-    return EstimationRequest(**values)
+from tests.helpers import DESCRIPTION, make_request
 
 
 def test_v1_golden_render() -> None:
-    system, user = loader.render_estimation_prompt(make_request())
+    system, user = loader.render_estimation_prompt(make_request(), version="v1")
 
     assert user == (
         "<project_description>\n" + DESCRIPTION + "\n</project_description>"
@@ -41,21 +27,24 @@ def test_v1_golden_render() -> None:
     )
 
 
+def test_v2_golden_render() -> None:
+    system, user = loader.render_estimation_prompt(make_request())
+
+    assert user == (
+        "<project_description>\n" + DESCRIPTION + "\n</project_description>"
+    )
+    assert (
+        hashlib.sha256(system.encode("utf-8")).hexdigest()
+        == "1169c39d2d29df29f119c44c1d761d056c4feb02b3e4f3f3fa7c6353d01ac1c2"
+    )
+
+
 @pytest.mark.parametrize(
     "output_format, fragment",
     [
-        (
-            OutputFormat.PHASES_TABLE,
-            "Present the estimation as a table with one row per project phase",
-        ),
-        (
-            OutputFormat.LINE_ITEMS,
-            "Present the estimation as a list of individual line items",
-        ),
-        (
-            OutputFormat.NARRATIVE,
-            "Present the estimation as a narrative of short paragraphs",
-        ),
+        (OutputFormat.PHASES_TABLE, "Use the `phases` array for the phase breakdown"),
+        (OutputFormat.LINE_ITEMS, "Use one entry in `phases` per line item"),
+        (OutputFormat.NARRATIVE, "Put the narrative estimation in `summary`"),
     ],
 )
 def test_output_format_selects_one_branch(output_format, fragment) -> None:
@@ -69,9 +58,9 @@ def test_output_format_selects_one_branch(output_format, fragment) -> None:
 @pytest.mark.parametrize(
     "detail_level, fragment",
     [
-        (DetailLevel.SUMMARY, "Keep the answer brief"),
-        (DetailLevel.MEDIUM, "Give a moderate breakdown"),
-        (DetailLevel.DETAILED, "Give a thorough breakdown"),
+        (DetailLevel.SUMMARY, "Group the work into a few high-level phases"),
+        (DetailLevel.MEDIUM, "Give a moderate breakdown with individual figures"),
+        (DetailLevel.DETAILED, "Give a thorough breakdown: assumptions for every phase"),
     ],
 )
 def test_detail_level_selects_one_branch(detail_level, fragment) -> None:
@@ -84,12 +73,19 @@ def test_examples_are_included_once() -> None:
     system, _ = loader.render_estimation_prompt(make_request())
 
     assert "<reference_estimations>" in system
+    assert system.count("--- EXAMPLE ") == 2
+    assert "duration_weeks" in system
+
+
+def test_v1_examples_remain_intact() -> None:
+    system, _ = loader.render_estimation_prompt(make_request(), version="v1")
+
     assert system.count("--- EXAMPLE ") == 3
-    assert "ESTIMATION_EXAMPLES" not in system
+    assert "| Task | Hours | Cost (EUR) |" in system
 
 
 def test_missing_variable_fails_loudly(monkeypatch, tmp_path) -> None:
-    version_dir = tmp_path / "v1"
+    version_dir = tmp_path / "v2"
     version_dir.mkdir()
     (version_dir / "system.j2").write_text("{{ missing }}", encoding="utf-8")
     (version_dir / "user.j2").write_text("{{ description }}", encoding="utf-8")
@@ -101,7 +97,7 @@ def test_missing_variable_fails_loudly(monkeypatch, tmp_path) -> None:
 
 def test_version_can_be_selected_without_changing_code(monkeypatch, tmp_path) -> None:
     shutil.copytree(loader.PROMPTS_ROOT / "v1", tmp_path / "v1")
-    shutil.copytree(loader.PROMPTS_ROOT / "v1", tmp_path / "v2")
+    shutil.copytree(loader.PROMPTS_ROOT / "v2", tmp_path / "v2")
     v2_system = tmp_path / "v2" / "system.j2"
     v2_system.write_text(
         v2_system.read_text(encoding="utf-8") + "\nV2 MARKER\n", encoding="utf-8"
@@ -123,4 +119,4 @@ def test_render_is_independent_of_the_working_directory(monkeypatch, tmp_path) -
 
 def test_prompts_package_is_importable() -> None:
     assert prompts.__name__ == "app.prompts"
-    assert loader.DEFAULT_PROMPT_VERSION == "v1"
+    assert loader.DEFAULT_PROMPT_VERSION == "v2"

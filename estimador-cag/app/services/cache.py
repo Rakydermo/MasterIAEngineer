@@ -19,12 +19,13 @@ import redis
 import structlog
 
 from app.config import Settings, get_settings
+from app.schemas.estimation import RESULT_SCHEMA_VERSION
 
 log = structlog.get_logger()
 
-CACHE_KEY_PREFIX = "estimation:v1"
-# Bumped when the response contract and the prompt-version key were introduced.
-CACHE_PAYLOAD_VERSION = 3
+CACHE_KEY_PREFIX = "estimation:v2"
+# Bumped when the structured-result contract replaced the text response.
+CACHE_PAYLOAD_VERSION = 4
 
 _WHITESPACE = re.compile(r"\s+")
 
@@ -54,6 +55,8 @@ def canonical_request(
     temperature: float,
     deployments: list[str],
     prompt_version: str,
+    result_schema_version: str = RESULT_SCHEMA_VERSION,
+    response_format: str = "estimation_result",
 ) -> dict[str, Any]:
     """Return the canonical payload shared by the cache key and the log."""
     return {
@@ -63,6 +66,8 @@ def canonical_request(
         "temperature": temperature,
         "deployments": deployments,
         "prompt_version": prompt_version,
+        "result_schema_version": result_schema_version,
+        "response_format": response_format,
     }
 
 
@@ -72,15 +77,25 @@ def build_cache_key(
     temperature: float,
     deployments: list[str],
     prompt_version: str,
+    result_schema_version: str = RESULT_SCHEMA_VERSION,
+    response_format: str = "estimation_result",
 ) -> str:
     """Derive a deterministic key from everything that shapes the response.
 
     The key covers the exact payload sent to the provider, the ordered
-    deployment list and the prompt version, so two versions cannot collide
-    even when they render the same text.
+    deployment list, the prompt version and the result schema version, so two
+    versions or response formats cannot collide.
     """
     raw = json.dumps(
-        canonical_request(messages, max_tokens, temperature, deployments, prompt_version),
+        canonical_request(
+            messages,
+            max_tokens,
+            temperature,
+            deployments,
+            prompt_version,
+            result_schema_version,
+            response_format,
+        ),
         sort_keys=True,
         ensure_ascii=False,
     )
@@ -89,12 +104,15 @@ def build_cache_key(
 
 
 def prompt_fingerprint(
-    messages: list[dict[str, str]], prompt_version: str
+    messages: list[dict[str, str]],
+    prompt_version: str,
+    result_schema_version: str = RESULT_SCHEMA_VERSION,
 ) -> dict[str, Any]:
     """Describe a prompt without persisting its literal content in logs."""
     raw = json.dumps(messages, sort_keys=True, ensure_ascii=False)
     return {
         "prompt_version": prompt_version,
+        "result_schema_version": result_schema_version,
         "message_roles": [message["role"] for message in messages],
         "message_lengths": [len(message["content"]) for message in messages],
         "prompt_sha256": hashlib.sha256(raw.encode("utf-8")).hexdigest(),

@@ -5,7 +5,11 @@ from typing import Literal
 
 from pydantic import BaseModel
 
-ErrorCode = Literal["timeout", "rate_limit", "upstream", "capacity", "config"]
+from app.schemas.estimation import EstimationResult
+
+ErrorCode = Literal[
+    "timeout", "rate_limit", "upstream", "capacity", "config", "invalid_output"
+]
 
 ERROR_CODES: tuple[ErrorCode, ...] = (
     "timeout",
@@ -13,6 +17,7 @@ ERROR_CODES: tuple[ErrorCode, ...] = (
     "upstream",
     "capacity",
     "config",
+    "invalid_output",
 )
 
 # Reused by both the HTTP errors and the in-stream error events so the two
@@ -23,6 +28,7 @@ ERROR_DETAILS: dict[ErrorCode, str] = {
     "capacity": "El servicio está saturado; reintenta más tarde",
     "upstream": "El proveedor del LLM no está disponible",
     "config": "Error de configuración del servicio LLM",
+    "invalid_output": "La estimación generada no cumple las reglas de coherencia",
 }
 
 
@@ -35,7 +41,7 @@ class StreamMeta(BaseModel):
 class StreamDone(BaseModel):
     """Terminal event carrying the same contract as the JSON endpoint."""
 
-    text: str
+    result: EstimationResult
     prompt_version: str
 
 
@@ -48,11 +54,6 @@ class StreamError(BaseModel):
 
 
 @dataclass(frozen=True)
-class DeltaEvent:
-    text: str
-
-
-@dataclass(frozen=True)
 class DoneEvent:
     result: StreamDone
 
@@ -62,4 +63,4 @@ class ErrorEvent:
     error: StreamError
 
 
-StreamEvent = DeltaEvent | DoneEvent | ErrorEvent
+StreamEvent = DoneEvent | ErrorEvent

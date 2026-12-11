@@ -1,3 +1,4 @@
+import json
 import threading
 from types import SimpleNamespace
 
@@ -8,6 +9,7 @@ import structlog
 from structlog.testing import capture_logs
 
 from app.config import Settings, get_settings
+from app.schemas.estimation import EstimationResult
 from app.services import llm_service
 from app.services.cache import InMemoryCache, build_cache_key
 from app.services.llm_service import (
@@ -18,7 +20,7 @@ from app.services.llm_service import (
     LLMUpstreamError,
     reset_llm_state,
 )
-from tests.helpers import DESCRIPTION, make_request
+from tests.helpers import DESCRIPTION, VALID_RESULT, VALID_RESULT_JSON, make_request
 
 REQUEST = make_request()
 
@@ -40,7 +42,7 @@ class FakeRouter:
 
 def make_response(
     model: str = "claude-haiku-4-5",
-    content: str = "## Estimación",
+    content: str = VALID_RESULT_JSON,
     prompt_tokens: int = 10,
     completion_tokens: int = 20,
     finish_reason: str | None = None,
@@ -93,7 +95,7 @@ def test_model_list_is_built_from_settings() -> None:
     assert params[0]["timeout"].read == 120
 
 
-def test_router_is_a_lazy_singleton() -> None:
+def test_router_is_a_singleton() -> None:
     first = llm_service._get_router()
     second = llm_service._get_router()
 
@@ -105,11 +107,94 @@ def test_router_is_a_lazy_singleton() -> None:
     ]
 
 
+class SequenceRouter:
+    """Return a different response per call, to exercise validation retries."""
+
+    def __init__(self, responses) -> None:
+        self.responses = responses
+        self.calls: list[dict] = []
+
+    def completion(self, **kwargs):
+        self.calls.append(kwargs)
+        return self.responses[len(self.calls) - 1]
+
+
+def test_invalid_output_retry_is_logged_without_content(monkeypatch) -> None:
+    monkeypatch.setattr(
+        llm_service, "get_settings", lambda: make_settings(LLM_STRUCTURED_MAX_RETRIES=1)
+    )
+    invalid = json.loads(json.dumps(VALID_RESULT))
+    invalid["summary"] = "SECRETO-RETRY"
+    invalid["total_duration_weeks"] = 999
+    fake = SequenceRouter(
+        [make_response(content=json.dumps(invalid)), make_response()]
+    )
+    monkeypatch.setattr(llm_service, "_get_router", lambda: fake)
+
+    with capture_logs(processors=(structlog.contextvars.merge_contextvars,)) as logs:
+        result = llm_service.generate_estimation(REQUEST)
+
+    assert result["result"] == VALID_RESULT
+    assert len(fake.calls) == 2
+    retries = [event for event in logs if event["event"] == "llm_invalid_output_retry"]
+    assert len(retries) == 1
+    assert retries[0]["attempt"] == 1
+    assert retries[0]["max_attempts"] == 2
+    assert retries[0]["result_schema_version"] == "v1"
+    assert "total_duration_weeks" in retries[0]["error"]
+    completed = next(
+        event for event in logs if event["event"] == "estimation_completed"
+    )
+    assert completed["outcome"] == "success"
+    assert completed["structured_attempts"] == 2
+    assert "SECRETO-RETRY" not in str(logs)
+
+
+def test_startup_builds_the_router_eagerly(monkeypatch) -> None:
+    from fastapi.testclient import TestClient
+
+    from app.main import app
+
+    calls: list[int] = []
+
+    def _fake_get_router() -> object:
+        calls.append(1)
+        return object()
+
+    monkeypatch.setattr(llm_service, "_get_router", _fake_get_router)
+
+    with TestClient(app) as client:
+        assert client.get("/health").status_code == 200
+
+    assert calls == [1]
+
+
+def test_startup_fails_when_a_deployment_lacks_structured_output(monkeypatch) -> None:
+    from fastapi.testclient import TestClient
+
+    from app.main import app
+
+    def _boom() -> object:
+        raise LLMConfigError("structured output is not supported by deployment x/y")
+
+    monkeypatch.setattr(llm_service, "_get_router", _boom)
+
+    with capture_logs(processors=(structlog.contextvars.merge_contextvars,)) as logs:
+        with pytest.raises(LLMConfigError):
+            with TestClient(app):
+                pass
+
+    failed = [event for event in logs if event["event"] == "llm_router_startup_failed"]
+    assert len(failed) == 1
+    assert failed[0]["error_type"] == "LLMConfigError"
+    assert "structured output is not supported" in failed[0]["error"]
+
+
 def test_router_falls_back_to_the_secondary_deployment(monkeypatch) -> None:
     monkeypatch.setattr(llm_service, "get_settings", lambda: make_settings())
     deployments = llm_service._build_model_list(make_settings())
     deployments[0]["litellm_params"]["mock_response"] = Exception("primary down")
-    deployments[1]["litellm_params"]["mock_response"] = "hello from secondary"
+    deployments[1]["litellm_params"]["mock_response"] = VALID_RESULT_JSON
     router = llm_service.Router(
         model_list=deployments, num_retries=0, cache_responses=False
     )
@@ -117,7 +202,7 @@ def test_router_falls_back_to_the_secondary_deployment(monkeypatch) -> None:
 
     result = llm_service.generate_estimation(REQUEST)
 
-    assert result["estimation"] == "hello from secondary"
+    assert result["result"] == VALID_RESULT
     assert result["model"] == "gpt-4o-mini"
     assert result["provider"] == "openai"
 
@@ -126,6 +211,7 @@ def test_litellm_noise_and_telemetry_are_disabled() -> None:
     assert litellm.telemetry is False
     assert litellm.suppress_debug_info is True
     assert litellm.drop_params is True
+    assert litellm.enable_json_schema_validation is True
 
 
 def test_generate_estimation_uses_the_logical_model(monkeypatch) -> None:
@@ -140,7 +226,7 @@ def test_generate_estimation_uses_the_logical_model(monkeypatch) -> None:
     assert messages[0]["role"] == "system"
     assert "senior software consultant" in messages[0]["content"]
     assert messages[1] == llm_service._messages_for(REQUEST)[1]
-    assert result["estimation"] == "## Estimación"
+    assert result["result"] == VALID_RESULT
 
 
 def test_primary_response_resolves_its_provider(monkeypatch) -> None:
@@ -247,7 +333,8 @@ def test_success_log_carries_consumption_and_cost(monkeypatch) -> None:
     ):
         assert key in completed, key
     assert completed["outcome"] == "success"
-    assert completed["prompt_version"] == "v1"
+    assert completed["prompt_version"] == "v2"
+    assert completed["result_schema_version"] == "v1"
     assert completed["cost_usd"] == pytest.approx(0.00042)
 
 
@@ -264,7 +351,7 @@ def test_unknown_cost_does_not_fail_the_request(monkeypatch) -> None:
     ) as logs:
         result = llm_service.generate_estimation(REQUEST)
 
-    assert result["estimation"] == "## Estimación"
+    assert result["result"] == VALID_RESULT
     completed = next(event for event in logs if event["event"] == "estimation_completed")
     assert completed["cost_usd"] is None
 
@@ -376,13 +463,14 @@ def test_provider_call_pins_temperature(monkeypatch) -> None:
 
     assert fake.calls[0]["max_tokens"] == 4000
     assert fake.calls[0]["temperature"] == 0.0
+    assert fake.calls[0]["response_format"] is EstimationResult
 
 
 def test_second_identical_request_is_served_from_cache(monkeypatch) -> None:
     monkeypatch.setattr(
         llm_service.litellm, "completion_cost", lambda completion_response: 0.00042
     )
-    fake = FakeRouter(response=make_response(content="## Cacheada"))
+    fake = FakeRouter(response=make_response(content=VALID_RESULT_JSON))
     monkeypatch.setattr(llm_service, "_get_router", lambda: fake)
     _enable_cache(monkeypatch)
 
@@ -391,7 +479,7 @@ def test_second_identical_request_is_served_from_cache(monkeypatch) -> None:
 
     assert first["cache_hit"] is False
     assert second["cache_hit"] is True
-    assert second["estimation"] == "## Cacheada"
+    assert second["result"] == VALID_RESULT
     assert second["model"] == first["model"]
     assert second["provider"] == first["provider"]
     assert second["usage"] == {
@@ -490,7 +578,8 @@ def test_cache_logs_carry_hit_marker_key_and_saved_cost(monkeypatch) -> None:
 
     hit = next(event for event in logs if event["event"] == "estimation_completed")
     assert hit["cache_hit"] is True
-    assert hit["prompt_version"] == "v1"
+    assert hit["prompt_version"] == "v2"
+    assert hit["result_schema_version"] == "v1"
     assert hit["cache_key"]
     assert hit["cost_avoided_usd"] == pytest.approx(0.00042)
 
@@ -529,12 +618,17 @@ def test_generating_estimation_logs_parameters_and_prompt_fingerprint(monkeypatc
         llm_service._messages_for(REQUEST)[1]["content"]
     )
     assert len(fingerprint["prompt_sha256"]) == 64
-    assert fingerprint["prompt_version"] == "v1"
+    assert fingerprint["prompt_version"] == "v2"
+    assert fingerprint["result_schema_version"] == "v1"
 
 
 def test_logs_never_contain_literal_transcription_or_estimation(monkeypatch) -> None:
     marker = "MARCADOR-UNICO-98765"
-    fake = FakeRouter(response=make_response(content=f"## Estimación {marker}"))
+    fake = FakeRouter(
+        response=make_response(
+            content=json.dumps({**VALID_RESULT, "summary": f"Estimación {marker}"})
+        )
+    )
     monkeypatch.setattr(llm_service, "_get_router", lambda: fake)
 
     with capture_logs(
@@ -571,7 +665,7 @@ def test_finish_reason_is_logged_and_truncation_controls_cache(
         llm_service.MAX_TOKENS,
         llm_service.TEMPERATURE,
         get_settings().configured_models(),
-        "v1",
+        "v2",
     )
     assert (cache.get(key) is not None) is complete
 
@@ -621,7 +715,7 @@ def test_cache_hit_logs_cache_latency_but_no_provider_latency(monkeypatch) -> No
 def _failing_and_recovering_router(settings: Settings) -> object:
     deployments = llm_service._build_model_list(settings)
     deployments[0]["litellm_params"]["mock_response"] = Exception("primary down")
-    deployments[1]["litellm_params"]["mock_response"] = "hello from secondary"
+    deployments[1]["litellm_params"]["mock_response"] = VALID_RESULT_JSON
     return llm_service.Router(
         model_list=deployments,
         num_retries=settings.LLM_MAX_RETRIES,

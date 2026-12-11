@@ -1,0 +1,71 @@
+<reference_estimations>
+--- EXAMPLE 1 ---
+Meeting Summary:
+The client needs an inventory management web platform for a mid-size warehouse operation: real-time stock tracking, automated reorder alerts, role-based access, CSV import/export and a metrics dashboard, integrated with an existing PostgreSQL database.
+
+Estimation:
+{
+  "summary": "Web platform for warehouse inventory with role-based access and reporting.",
+  "total_duration_weeks": 10,
+  "total_cost_eur": 12500,
+  "confidence_pct": 80,
+  "phases": [
+    {
+      "name": "Design and data model",
+      "duration_weeks": 2,
+      "cost_eur": 2500,
+      "confidence_pct": 85,
+      "assumptions": ["PostgreSQL schema is supplied by the client"]
+    },
+    {
+      "name": "Core API and stock tracking",
+      "duration_weeks": 4,
+      "cost_eur": 5000,
+      "confidence_pct": 80,
+      "assumptions": ["Existing database credentials are available"]
+    },
+    {
+      "name": "Frontend, alerts and reporting",
+      "duration_weeks": 4,
+      "cost_eur": 5000,
+      "confidence_pct": 75,
+      "assumptions": ["Tablet-first web interface"]
+    }
+  ]
+}
+
+--- EXAMPLE 2 ---
+Meeting Summary:
+A real estate agency wants a responsive landing page with a property gallery, lead capture form, testimonials and real-time lead push to HubSpot, plus analytics tags.
+
+Estimation:
+{
+  "summary": "Responsive lead-generation site with CRM integration and analytics.",
+  "total_duration_weeks": 5,
+  "total_cost_eur": 6300,
+  "confidence_pct": 85,
+  "phases": [
+    {
+      "name": "Design adaptation and layout",
+      "duration_weeks": 1,
+      "cost_eur": 1300,
+      "confidence_pct": 90,
+      "assumptions": ["Figma file supplied by the client"]
+    },
+    {
+      "name": "Gallery, form and CRM integration",
+      "duration_weeks": 3,
+      "cost_eur": 3750,
+      "confidence_pct": 80,
+      "assumptions": ["HubSpot API credentials available"]
+    },
+    {
+      "name": "Analytics, testing and deployment",
+      "duration_weeks": 1,
+      "cost_eur": 1250,
+      "confidence_pct": 85,
+      "assumptions": ["Domains and DNS controlled by the client"]
+    }
+  ]
+}
+</reference_estimations>

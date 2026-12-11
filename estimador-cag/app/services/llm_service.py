@@ -10,13 +10,17 @@ import litellm
 import structlog
 from litellm import Router
 from litellm.router import RetryPolicy
+from pydantic import ValidationError
 
 from app.config import Settings, get_settings, split_model_id
 from app.prompts.loader import DEFAULT_PROMPT_VERSION, render_estimation_prompt
-from app.schemas.estimation import EstimationRequest
+from app.schemas.estimation import (
+    RESULT_SCHEMA_VERSION,
+    EstimationRequest,
+    EstimationResult,
+)
 from app.schemas.stream import (
     ERROR_DETAILS,
-    DeltaEvent,
     DoneEvent,
     ErrorCode,
     ErrorEvent,
@@ -37,6 +41,7 @@ from app.services.cache import (
 litellm.telemetry = False
 litellm.suppress_debug_info = True
 litellm.drop_params = True
+litellm.enable_json_schema_validation = True
 
 log = structlog.get_logger()
 
@@ -81,6 +86,21 @@ class LLMCapacityError(LLMServiceError):
     """The local concurrency limit is exhausted."""
 
 
+class LLMInvalidOutputError(LLMServiceError):
+    """The provider replied but the result failed local validation."""
+
+    @staticmethod
+    def from_validation_error(exc: ValidationError) -> "LLMInvalidOutputError":
+        """Describe only field locations and error types, never the content."""
+        locations = []
+        for error in exc.errors():
+            loc = ".".join(str(part) for part in error["loc"])
+            # Model-level validators have no loc; their message is a static
+            # string from our own validators, so it leaks no content.
+            locations.append(f"{loc}:{error['type']}" if loc else error["msg"])
+        return LLMInvalidOutputError(f"invalid estimation output: {', '.join(locations)}")
+
+
 def _messages_for(
     request: EstimationRequest, version: str = DEFAULT_PROMPT_VERSION
 ) -> list[dict[str, str]]:
@@ -105,6 +125,26 @@ def _build_timeout(settings: Settings) -> httpx.Timeout:
 def _api_key_for(settings: Settings, provider: str) -> str | None:
     """Return the API key configured for a provider."""
     return settings.ANTHROPIC_API_KEY if provider == "anthropic" else settings.OPENAI_API_KEY
+
+
+def _message_content(response: Any) -> str | None:
+    """Read the text payload from a completion chunk or response."""
+    choices = getattr(response, "choices", None)
+    choice = choices[0] if choices else None
+    message = getattr(choice, "message", None) if choice is not None else None
+    delta = getattr(choice, "delta", None) if choice is not None else None
+    holder = message if message is not None else delta
+    return getattr(holder, "content", None) if holder is not None else None
+
+
+def _validate_result(content: str | None) -> EstimationResult:
+    """Validate the provider payload with the same model sent as the schema."""
+    if not content:
+        raise LLMInvalidOutputError("empty estimation output")
+    try:
+        return EstimationResult.model_validate_json(content)
+    except ValidationError as exc:
+        raise LLMInvalidOutputError.from_validation_error(exc) from exc
 
 
 def _build_model_list(settings: Settings) -> list[dict[str, Any]]:
@@ -133,6 +173,11 @@ def _get_router() -> Router:
         with _state_lock:
             if _router is None:
                 settings = get_settings()
+                for model in settings.configured_models():
+                    if not litellm.supports_response_schema(model=model):
+                        raise LLMConfigError(
+                            f"structured output is not supported by deployment {model}"
+                        )
                 _router = Router(
                     model_list=_build_model_list(settings),
                     num_retries=settings.LLM_MAX_RETRIES,
@@ -236,6 +281,7 @@ def _call_router(messages: list[dict[str, str]]) -> Any:
             messages=messages,
             max_tokens=MAX_TOKENS,
             temperature=TEMPERATURE,
+            response_format=EstimationResult,
         )
     except LLMServiceError:
         raise
@@ -329,7 +375,11 @@ def _completion_cost(response: Any) -> float | None:
 
 
 def _normalize_response(
-    response: Any, settings: Settings, finish_reason: str, prompt_version: str
+    response: Any,
+    settings: Settings,
+    finish_reason: str,
+    prompt_version: str,
+    result: EstimationResult,
 ) -> dict[str, Any]:
     """Turn a LiteLLM response into the service contract."""
     usage = getattr(response, "usage", None)
@@ -350,10 +400,11 @@ def _normalize_response(
         total_tokens=total_tokens,
         cost_usd=cost,
         finish_reason=finish_reason,
+        result_schema_version=RESULT_SCHEMA_VERSION,
     )
 
-    result = {
-        "estimation": response.choices[0].message.content,
+    payload = {
+        "result": result.model_dump(),
         "model": model,
         "provider": provider,
         "usage": {
@@ -365,7 +416,7 @@ def _normalize_response(
         "cache_hit": False,
         "prompt_version": prompt_version,
     }
-    return result
+    return payload
 
 
 def _log_failure(
@@ -385,6 +436,19 @@ def _log_failure(
         cache_lookup_ms=cache_lookup_ms,
         provider_ms=provider_ms,
         **_route_fields(include_identity=True),
+    )
+
+
+def _log_invalid_output_retry(
+    exc: LLMInvalidOutputError, attempt: int, total_attempts: int
+) -> None:
+    """Log a validation retry with locations only; never the rejected content."""
+    log.warning(
+        "llm_invalid_output_retry",
+        attempt=attempt + 1,
+        max_attempts=total_attempts,
+        error=str(exc),
+        result_schema_version=RESULT_SCHEMA_VERSION,
     )
 
 
@@ -410,7 +474,8 @@ def _cache_lookup(cache: Cache, key: str) -> dict[str, Any] | None:
 def _cache_store(cache: Cache, key: str, result: dict[str, Any]) -> None:
     """Persist a successful estimation, ignoring cache failures."""
     entry = {
-        "estimation": result["estimation"],
+        "result": result["result"],
+        "result_schema_version": RESULT_SCHEMA_VERSION,
         "model": result["model"],
         "provider": result["provider"],
         "usage": dict(result["usage"]),
@@ -430,7 +495,7 @@ def _cache_hit(
 ) -> dict[str, Any]:
     """Build the service contract for a response served from the cache."""
     result = {
-        "estimation": cached["estimation"],
+        "result": cached["result"],
         "model": cached["model"],
         "provider": cached["provider"],
         "usage": {
@@ -454,6 +519,7 @@ def _cache_hit(
         provider=result["provider"],
         model=result["model"],
         prompt_version=result["prompt_version"],
+        result_schema_version=cached.get("result_schema_version", RESULT_SCHEMA_VERSION),
     )
     return result
 
@@ -475,6 +541,8 @@ def generate_estimation(
             TEMPERATURE,
             settings.configured_models(),
             version,
+            result_schema_version=RESULT_SCHEMA_VERSION,
+            response_format="estimation_result",
         )
         if cache is not None
         else None
@@ -487,6 +555,7 @@ def generate_estimation(
         max_tokens=MAX_TOKENS,
         temperature=TEMPERATURE,
         prompt=prompt_fingerprint(messages, version),
+        result_schema_version=RESULT_SCHEMA_VERSION,
     )
 
     cache_lookup_ms: float | None = None
@@ -503,23 +572,40 @@ def generate_estimation(
         raise LLMCapacityError("LLM concurrency limit reached")
 
     provider_started = time.perf_counter()
+    total_attempts = settings.LLM_STRUCTURED_MAX_RETRIES + 1
     try:
-        response = _call_router(messages)
-    except LLMServiceError as exc:
-        _log_failure(
-            exc,
-            started,
-            cache_lookup_ms=cache_lookup_ms,
-            provider_ms=round((time.perf_counter() - provider_started) * 1000, 1),
-        )
-        raise
+        for attempt in range(total_attempts):
+            try:
+                response = _call_router(messages)
+            except LLMServiceError as exc:
+                _log_failure(
+                    exc,
+                    started,
+                    cache_lookup_ms=cache_lookup_ms,
+                    provider_ms=round((time.perf_counter() - provider_started) * 1000, 1),
+                )
+                raise
+            reason = _finish_reason(response)
+            try:
+                validated = _validate_result(_message_content(response))
+            except LLMInvalidOutputError as exc:
+                if attempt + 1 < total_attempts:
+                    _log_invalid_output_retry(exc, attempt, total_attempts)
+                    continue
+                _log_failure(
+                    exc,
+                    started,
+                    cache_lookup_ms=cache_lookup_ms,
+                    provider_ms=round((time.perf_counter() - provider_started) * 1000, 1),
+                )
+                raise
+            break
     finally:
         semaphore.release()
 
     provider_ms = round((time.perf_counter() - provider_started) * 1000, 1)
-    reason = _finish_reason(response)
     complete = not _is_truncated(reason)
-    result = _normalize_response(response, settings, reason, version)
+    result = _normalize_response(response, settings, reason, version, validated)
     result["duration_ms"] = _elapsed_ms(started)
     if cache is not None and cache_key is not None and complete:
         _cache_store(cache, cache_key, result)
@@ -534,6 +620,8 @@ def generate_estimation(
         provider=result["provider"],
         model=result["model"],
         prompt_version=version,
+        result_schema_version=RESULT_SCHEMA_VERSION,
+        structured_attempts=attempt + 1,
         input_tokens=result["usage"]["input_tokens"],
         output_tokens=result["usage"]["output_tokens"],
         total_tokens=result["usage"]["total_tokens"],
@@ -557,6 +645,8 @@ def stream_error_code(exc: LLMServiceError) -> ErrorCode:
         return "capacity"
     if isinstance(exc, LLMConfigError):
         return "config"
+    if isinstance(exc, LLMInvalidOutputError):
+        return "invalid_output"
     return "upstream"
 
 
@@ -568,6 +658,7 @@ def _call_router_stream(messages: list[dict[str, str]]) -> Any:
             messages=messages,
             max_tokens=MAX_TOKENS,
             temperature=TEMPERATURE,
+            response_format=EstimationResult,
             stream=True,
             stream_options={"include_usage": True},
         )
@@ -618,22 +709,18 @@ def open_estimation_stream(
     started: float | None = None,
     prompt_version: str = DEFAULT_PROMPT_VERSION,
 ) -> Iterator[StreamEvent]:
-    """Yield estimation fragments, then a terminal event, holding a concurrency slot.
+    """Accumulate a structured result, validate it, then emit a terminal event.
 
-    The caller acquires ``semaphore`` before starting the stream and this
-    generator always releases it. Failures before the first fragment are raised
-    so the HTTP layer can still choose a status code; failures afterwards become
-    an ``ErrorEvent`` because the response headers are already committed.
+    No partial fragments are yielded: a JSON object is only useful once it is
+    complete. The caller acquires ``semaphore`` before starting the generator
+    and this generator always releases it.
     """
     started = started if started is not None else time.perf_counter()
     _last_attempt.set(None)
     _attempts.set([])
     deadline = time.monotonic() + settings.LLM_STREAM_MAX_DURATION_S
     emitted = False
-    fragments: list[str] = []
-    usage: Any | None = None
-    answered_model: str | None = None
-    finish_reason = UNKNOWN
+    provider_started = time.perf_counter()
 
     log.info(
         "generating_estimation_stream",
@@ -642,63 +729,78 @@ def open_estimation_stream(
         max_tokens=MAX_TOKENS,
         temperature=TEMPERATURE,
         prompt=prompt_fingerprint(messages, prompt_version),
+        result_schema_version=RESULT_SCHEMA_VERSION,
     )
 
-    provider_started = time.perf_counter()
     try:
-        chunks = _call_router_stream(messages)
-        for chunk in chunks:
-            if time.monotonic() >= deadline:
-                raise LLMTimeoutError("LLM streaming budget exceeded")
+        total_attempts = settings.LLM_STRUCTURED_MAX_RETRIES + 1
+        for attempt in range(total_attempts):
+            fragments: list[str] = []
+            usage: Any | None = None
+            answered_model: str | None = None
+            finish_reason = UNKNOWN
+            chunks = _call_router_stream(messages)
+            for chunk in chunks:
+                if time.monotonic() >= deadline:
+                    raise LLMTimeoutError("LLM streaming budget exceeded")
 
-            chunk_usage = getattr(chunk, "usage", None)
-            if chunk_usage is not None:
-                usage = chunk_usage
+                chunk_usage = getattr(chunk, "usage", None)
+                if chunk_usage is not None:
+                    usage = chunk_usage
 
-            choices = getattr(chunk, "choices", None)
-            choice = choices[0] if choices else None
-            delta = getattr(choice, "delta", None) if choice is not None else None
-            chunk_reason = getattr(choice, "finish_reason", None) if choice else None
-            if chunk_reason:
-                finish_reason = str(chunk_reason)
-            content = getattr(delta, "content", None) if delta is not None else None
-            if content:
-                emitted = True
-                fragments.append(content)
-                yield DeltaEvent(content)
+                choices = getattr(chunk, "choices", None)
+                choice = choices[0] if choices else None
+                delta = getattr(choice, "delta", None) if choice is not None else None
+                chunk_reason = getattr(choice, "finish_reason", None) if choice else None
+                if chunk_reason:
+                    finish_reason = str(chunk_reason)
+                content = getattr(delta, "content", None) if delta is not None else None
+                if content:
+                    fragments.append(content)
 
-            chunk_model = getattr(chunk, "model", None)
-            if chunk_model:
-                answered_model = chunk_model
+                chunk_model = getattr(chunk, "model", None)
+                if chunk_model:
+                    answered_model = chunk_model
+
+            try:
+                validated = _validate_result("".join(fragments))
+            except LLMInvalidOutputError as exc:
+                if attempt + 1 < total_attempts:
+                    _log_invalid_output_retry(exc, attempt, total_attempts)
+                    continue
+                raise
+            emitted = True
+            break
 
         provider_ms = round((time.perf_counter() - provider_started) * 1000, 1)
-        estimation = "".join(fragments)
         model = answered_model or settings.LLM_MODEL
         provider = _resolve_provider(model, settings)
         usage_payload = _stream_usage(usage, model)
         complete = not _is_truncated(finish_reason)
         result = {
-            "estimation": estimation,
+            "result": validated.model_dump(),
             "model": model,
             "provider": provider,
             "usage": usage_payload,
             "cache_hit": False,
             "prompt_version": prompt_version,
+            "result_schema_version": RESULT_SCHEMA_VERSION,
         }
         if cache is not None and cache_key is not None and complete:
             _cache_store(cache, cache_key, result)
 
-        duration_ms = _elapsed_ms(started)
         log.info(
             "estimation_completed",
             outcome="success",
-            duration_ms=duration_ms,
+            duration_ms=_elapsed_ms(started),
             cache_hit=False,
             cache_key=short_cache_key(cache_key) if cache_key is not None else None,
             cost_avoided_usd=None,
             provider=provider,
             model=model,
             prompt_version=prompt_version,
+            result_schema_version=RESULT_SCHEMA_VERSION,
+            structured_attempts=attempt + 1,
             input_tokens=usage_payload["input_tokens"],
             output_tokens=usage_payload["output_tokens"],
             total_tokens=usage_payload["total_tokens"],
@@ -709,9 +811,7 @@ def open_estimation_stream(
             provider_ms=provider_ms,
             **_route_fields(),
         )
-        yield DoneEvent(
-            StreamDone(text=estimation, prompt_version=prompt_version)
-        )
+        yield DoneEvent(StreamDone(result=validated, prompt_version=prompt_version))
     except LLMServiceError as exc:
         _log_failure(
             exc,
@@ -723,9 +823,7 @@ def open_estimation_stream(
             raise
         code = stream_error_code(exc)
         yield ErrorEvent(
-            StreamError(
-                code=code, detail=ERROR_DETAILS[code], request_id=request_id
-            )
+            StreamError(code=code, detail=ERROR_DETAILS[code], request_id=request_id)
         )
     except Exception as exc:
         translated = _translate_error(exc)
@@ -739,9 +837,7 @@ def open_estimation_stream(
             raise translated from exc
         code = stream_error_code(translated)
         yield ErrorEvent(
-            StreamError(
-                code=code, detail=ERROR_DETAILS[code], request_id=request_id
-            )
+            StreamError(code=code, detail=ERROR_DETAILS[code], request_id=request_id)
         )
     finally:
         semaphore.release()

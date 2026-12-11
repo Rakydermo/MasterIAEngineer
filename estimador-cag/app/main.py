@@ -8,6 +8,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from app.config import get_settings
 from app.middleware import RequestIDMiddleware
 from app.routers import estimations
+from app.services import llm_service
 
 
 def configure_logging() -> None:
@@ -43,6 +44,17 @@ async def lifespan(app: FastAPI):
     configure_logging()
     log = structlog.get_logger()
     settings = get_settings()
+    try:
+        # Fail fast: a deployment without structured-output support must not
+        # start serving requests that would silently degrade to plain text.
+        llm_service._get_router()
+    except Exception as exc:
+        log.error(
+            "llm_router_startup_failed",
+            error_type=type(exc).__name__,
+            error=str(exc),
+        )
+        raise
     log.info("application_started", environment=settings.APP_ENV)
     yield
     log.info("application_shutdown")

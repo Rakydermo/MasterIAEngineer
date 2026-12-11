@@ -5,10 +5,10 @@ from fastapi.testclient import TestClient
 from app.main import app
 from app.services import llm_service
 from app.services.cache import InMemoryCache
-from tests.helpers import make_payload
+from tests.helpers import VALID_RESULT, VALID_RESULT_JSON, make_payload
 
 INTERNAL_RESULT = {
-    "estimation": "## Estimación de prueba",
+    "result": VALID_RESULT,
     "model": "test-model",
     "provider": "anthropic",
     "usage": {
@@ -18,7 +18,7 @@ INTERNAL_RESULT = {
         "cost_usd": 0.00011,
     },
     "cache_hit": False,
-    "prompt_version": "v1",
+    "prompt_version": "v2",
     "duration_ms": 1.0,
 }
 
@@ -27,7 +27,7 @@ def _fake_estimation(request) -> dict:
     return INTERNAL_RESULT
 
 
-def test_estimate_returns_only_text_and_prompt_version(monkeypatch) -> None:
+def test_estimate_returns_only_result_and_prompt_version(monkeypatch) -> None:
     monkeypatch.setattr(
         "app.routers.estimations.generate_estimation", _fake_estimation
     )
@@ -37,8 +37,8 @@ def test_estimate_returns_only_text_and_prompt_version(monkeypatch) -> None:
 
     assert response.status_code == 200
     assert response.json() == {
-        "text": INTERNAL_RESULT["estimation"],
-        "prompt_version": "v1",
+        "result": VALID_RESULT,
+        "prompt_version": "v2",
     }
     assert response.headers.get("x-request-id")
 
@@ -100,7 +100,7 @@ class _FakeRouter:
 def _provider_response() -> SimpleNamespace:
     return SimpleNamespace(
         model="claude-haiku-4-5",
-        choices=[SimpleNamespace(message=SimpleNamespace(content="## Estimación"))],
+        choices=[SimpleNamespace(message=SimpleNamespace(content=VALID_RESULT_JSON))],
         usage=SimpleNamespace(prompt_tokens=10, completion_tokens=20, total_tokens=30),
     )
 
@@ -121,6 +121,6 @@ def test_identical_requests_use_the_cache(monkeypatch) -> None:
 
     assert first.status_code == 200
     assert second.status_code == 200
-    assert first.json() == {"text": "## Estimación", "prompt_version": "v1"}
+    assert first.json() == {"result": VALID_RESULT, "prompt_version": "v2"}
     assert second.json() == first.json()
     assert len(fake.calls) == 1

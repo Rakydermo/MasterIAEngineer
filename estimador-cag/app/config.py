@@ -34,6 +34,7 @@ class Settings(BaseSettings):
     LLM_WRITE_TIMEOUT_S: float = Field(default=10, gt=0)
     LLM_POOL_TIMEOUT_S: float = Field(default=5, gt=0)
     LLM_MAX_RETRIES: int = Field(default=0, ge=0)
+    LLM_STRUCTURED_MAX_RETRIES: int = Field(default=1, ge=0)
     LLM_MAX_CONCURRENCY: int = Field(default=8, gt=0)
     # None means "derive from the per-attempt budget"; explicit values must be positive.
     LLM_STREAM_MAX_DURATION_S: float | None = Field(default=None, gt=0)

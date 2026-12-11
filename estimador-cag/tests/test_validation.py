@@ -1,11 +1,11 @@
 from fastapi.testclient import TestClient
 
 from app.main import app
-from tests.helpers import make_payload
+from tests.helpers import VALID_RESULT, make_payload
 
 INTERNAL_RESULT = {
-    "estimation": "## Estimación de prueba",
-    "prompt_version": "v1",
+    "result": VALID_RESULT,
+    "prompt_version": "v2",
 }
 
 

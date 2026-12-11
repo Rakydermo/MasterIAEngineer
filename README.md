@@ -1,6 +1,6 @@
 # Estimador CAG — Servicio de estimación de software con IA
 
-API FastAPI que convierte una petición tipada (descripción, tipo de proyecto, nivel de detalle y formato de salida) en una estimación de software en markdown, generada por un LLM. El prompt vive en el backend como plantilla Jinja2 versionada, no en el textarea del usuario. Arquitectura **CAG (Cache-Augmented Generation)**: el contexto son ejemplos estáticos incluidos en la plantilla; no hay base de datos vectorial, retrieval ni persistencia de descripciones. El **cache exacto** opcional reutiliza respuestas ya generadas como optimización, nunca como fuente de contexto.
+API FastAPI que convierte una petición tipada (descripción, tipo de proyecto, nivel de detalle y formato de salida) en una estimación de software estructurada y validada (`EstimationResult`), generada por un LLM vía salida estructurada del proveedor. El prompt vive en el backend como plantilla Jinja2 versionada, no en el textarea del usuario. Arquitectura **CAG (Cache-Augmented Generation)**: el contexto son ejemplos estáticos incluidos en la plantilla; no hay base de datos vectorial, retrieval ni persistencia de descripciones. El **cache exacto** opcional reutiliza respuestas ya generadas como optimización, nunca como fuente de contexto.
 
 **Documentación completa del servicio, contrato HTTP/SSE y configuración:** [`estimador-cag/README.md`](estimador-cag/README.md).
 
@@ -9,13 +9,13 @@ API FastAPI que convierte una petición tipada (descripción, tipo de proyecto, 
 | Capacidad | Detalle |
 |---|---|
 | `GET /health` | Estado, versión y entorno |
-| `POST /api/v1/estimate` | Estimación JSON con `text` y `prompt_version` |
-| `POST /api/v1/estimate/stream` | Estimación progresiva por SSE: `meta` → `delta`* → `done` (`text`, `prompt_version`), o `error` tras el primer fragmento |
-| Prompt versionado | `app/prompts/estimation/v1/*.j2` + loader con `StrictUndefined`; la versión viaja en respuesta, log y cache |
-| Abstracción LLM | `litellm.Router` bajo el alias `estimator`, failover ordenado, timeouts, reintentos y concurrencia acotada |
-| Cache exacto | Opcional, en Redis o en memoria; clave SHA-256 de mensajes, parámetros, despliegues y versión del prompt; fail-open |
-| Trazabilidad | `X-Request-ID` en toda respuesta, logs estructurados con huella del prompt, `finish_reason`, ruta de llamada y latencias |
-| Errores | Taxonomía estable: 422, 500, 502, 503 (con `Retry-After`) y 504, sin filtrar mensajes del proveedor |
+| `POST /api/v1/estimate` | Estimación JSON con `result` (objeto validado) y `prompt_version` |
+| `POST /api/v1/estimate/stream` | Estimación por SSE sin fragmentos: `meta` → `done` (`result`, `prompt_version`), o `error` tras el primer evento; la validación ocurre antes del primer evento |
+| Prompt versionado | `app/prompts/estimation/v2/*.j2` por defecto (`v1` conservada) + loader con `StrictUndefined`; la versión viaja en respuesta, log y cache |
+| Abstracción LLM | `litellm.Router` bajo el alias `estimator`, `response_format=EstimationResult` (sin Instructor ni SDK de proveedor), failover ordenado, timeouts, reintentos y concurrencia acotada; si un despliegue no soporta el esquema, el arranque falla |
+| Cache exacto | Opcional, en Redis o en memoria; clave SHA-256 de mensajes, parámetros, despliegues, versión del prompt y versión del esquema, con payload v4; fail-open |
+| Trazabilidad | `X-Request-ID` en toda respuesta, logs estructurados con huella del prompt y versiones de prompt/esquema, `finish_reason`, ruta de llamada y latencias |
+| Errores | Taxonomía estable: 422, 500, 502 (fallo del proveedor o `invalid_output` tras agotar reintentos de validación), 503 (con `Retry-After`) y 504, sin filtrar mensajes del proveedor ni el resultado rechazado |
 | Interfaz web | `streamlit_app.py`: formulario tipado con `st.form`, sin chat ni historial |
 | Arnés de revisión | Skill `review-exercise` para revisar ejercicios semanales contra su enunciado |
 
@@ -53,7 +53,7 @@ curl -X POST http://127.0.0.1:8000/api/v1/estimate \
   }'
 ```
 
-Respuesta: `{"text": "...", "prompt_version": "v1"}`. `description` va de 20 a 2000 caracteres; los enums son `project_type` (`mobile_app`, `web_saas`, `internal_tool`, `data_pipeline`), `detail_level` (`summary`, `medium`, `detailed`) y `output_format` (`phases_table`, `line_items`, `narrative`). Para streaming, usa `POST /api/v1/estimate/stream` con el mismo cuerpo y `fetch` con `ReadableStream` (`EventSource` no permite POST).
+Respuesta: `{"result": {"summary": "...", "total_duration_weeks": 10, "total_cost_eur": 12000, "confidence_pct": 80, "phases": [{"name": "Design", "duration_weeks": 4, "cost_eur": 4000, "confidence_pct": 90, "assumptions": []}]}, "prompt_version": "v2"}`. `description` va de 20 a 2000 caracteres; los enums son `project_type` (`mobile_app`, `web_saas`, `internal_tool`, `data_pipeline`), `detail_level` (`summary`, `medium`, `detailed`) y `output_format` (`phases_table`, `line_items`, `narrative`). Para streaming, usa `POST /api/v1/estimate/stream` con el mismo cuerpo y `fetch` con `ReadableStream` (`EventSource` no permite POST); el stream emite `meta` y `done`, sin eventos `delta`, porque el JSON se valida completo antes del primer evento.
 
 ### Interfaz Streamlit
 
@@ -63,7 +63,7 @@ uv sync --group ui
 uv run --group ui streamlit run streamlit_app.py
 ```
 
-`frontend/app.py` sigue siendo válido como entry point alternativo: ambos llaman a la misma función `render()`. La UI consume el servicio por HTTP: no importa `app/`, no comparte estado y cada envío del formulario es una petición independiente. Lee la URL base de `UI_API_BASE_URL` (por defecto `http://127.0.0.1:8000`). El formulario captura descripción, tipo de proyecto, nivel de detalle y formato de salida, y muestra el markdown junto a `prompt_version`.
+`frontend/app.py` sigue siendo válido como entry point alternativo: ambos llaman a la misma función `render()`. La UI consume el servicio por HTTP: no importa `app/`, no comparte estado y cada envío del formulario es una petición independiente. Lee la URL base de `UI_API_BASE_URL` (por defecto `http://127.0.0.1:8000`). El formulario captura descripción, tipo de proyecto, nivel de detalle y formato de salida, y muestra el resultado estructurado junto a `prompt_version`: tabla de fases si se pidió `phases_table`, resumen en los demás formatos, sin calcular totales propios.
 
 ### Tests y calidad
 
@@ -101,7 +101,7 @@ Los tests son sin red, sin Redis y sin claves reales: mockean el Router y usan u
 
 `openspec/` es la fuente de planificación. Las skills y comandos `openspec-*` repartidos por `.agents/`, `.claude/`, `.github/`, `.opencode/` y otros directorios son copias generadas: edita `openspec/` o regenera con `openspec update`.
 
-Specs canónicas en `openspec/specs/`: `estimations`, `llm-abstraction`, `streamlit-ui` y `exercise-review`. Los cambios archivados están en `openspec/changes/archive/`. Hay un change activo, `2026-12-11-formulario-tipado-y-prompts-versionados`, que sustituye la transcripción libre y el chat por un contrato tipado y prompts versionados.
+Specs canónicas en `openspec/specs/`: `estimations`, `llm-abstraction`, `prompt-templates`, `streamlit-ui` y `exercise-review`. Los cambios archivados están en `openspec/changes/archive/`. Hay un change activo, `2026-12-11-salida-estructurada-json-schema`, que sustituye la salida markdown por un resultado estructurado validado con JSON Schema y elimina los eventos `delta` del streaming.
 
 ## Revisión de ejercicios
 

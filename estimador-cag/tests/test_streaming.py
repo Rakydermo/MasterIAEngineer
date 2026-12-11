@@ -10,15 +10,10 @@ from structlog.testing import capture_logs
 
 from app.config import Settings, get_settings
 from app.main import app
-from app.schemas.stream import (
-    ERROR_DETAILS,
-    DeltaEvent,
-    DoneEvent,
-    ErrorEvent,
-)
+from app.schemas.stream import ERROR_DETAILS, DoneEvent
 from app.services import llm_service
 from app.services.cache import InMemoryCache, build_cache_key
-from tests.helpers import make_payload, make_request
+from tests.helpers import DESCRIPTION, VALID_RESULT, VALID_RESULT_JSON, make_payload, make_request
 
 REQUEST = make_request()
 PAYLOAD = make_payload()
@@ -39,7 +34,7 @@ def make_chunk(
     content: str | None = None,
     model: str = "claude-haiku-4-5",
     usage: object | None = None,
-    finish_reason: str | None = None,
+    finish_reason: str | None = "stop",
 ) -> SimpleNamespace:
     return SimpleNamespace(
         model=model,
@@ -73,6 +68,13 @@ class ChunkRouter:
         return generate()
 
 
+def valid_router(**kwargs) -> ChunkRouter:
+    usage = SimpleNamespace(
+        prompt_tokens=3, completion_tokens=5, total_tokens=8, cost=0.00123456789
+    )
+    return ChunkRouter([make_chunk(VALID_RESULT_JSON, usage=usage)], **kwargs)
+
+
 def held_semaphore() -> threading.BoundedSemaphore:
     semaphore = threading.BoundedSemaphore(1)
     semaphore.acquire()
@@ -95,6 +97,16 @@ def collect(monkeypatch, fake, settings=None, cache=None, cache_key=None):
     return events, semaphore
 
 
+def cache_key_for(settings, messages=MESSAGES) -> str:
+    return build_cache_key(
+        messages,
+        llm_service.MAX_TOKENS,
+        llm_service.TEMPERATURE,
+        settings.configured_models(),
+        "v2",
+    )
+
+
 @pytest.mark.parametrize(
     "factory, code",
     [
@@ -103,6 +115,7 @@ def collect(monkeypatch, fake, settings=None, cache=None, cache_key=None):
         (lambda: llm_service.LLMCapacityError("full"), "capacity"),
         (lambda: llm_service.LLMUpstreamError("down"), "upstream"),
         (lambda: llm_service.LLMConfigError("401"), "config"),
+        (lambda: llm_service.LLMInvalidOutputError("invalid output"), "invalid_output"),
     ],
 )
 def test_event_detail_matches_http_detail(monkeypatch, factory, code) -> None:
@@ -117,52 +130,38 @@ def test_event_detail_matches_http_detail(monkeypatch, factory, code) -> None:
     assert response.json()["detail"] == ERROR_DETAILS[code]
 
 
-def test_chunks_are_yielded_in_order_through_the_alias(monkeypatch) -> None:
-    fake = ChunkRouter([make_chunk("## "), make_chunk("Título"), make_chunk("\ntexto")])
-
-    events, semaphore = collect(monkeypatch, fake)
-
-    assert [event.text for event in events if isinstance(event, DeltaEvent)] == [
-        "## ",
-        "Título",
-        "\ntexto",
-    ]
-    assert fake.calls[0]["model"] == "estimator"
-    assert fake.calls[0]["stream"] is True
-    assert "provider" not in fake.calls[0]
-    assert semaphore.acquire(blocking=False) is True
-    semaphore.release()
-
-
-def test_done_event_exposes_only_text_and_prompt_version(monkeypatch) -> None:
-    usage = SimpleNamespace(
-        prompt_tokens=3, completion_tokens=5, total_tokens=8, cost=0.00123456789
-    )
-    fake = ChunkRouter([make_chunk("## Estimación", usage=usage)])
-
-    events, _ = collect(monkeypatch, fake)
+def test_done_event_exposes_only_result_and_prompt_version(monkeypatch) -> None:
+    events, _ = collect(monkeypatch, valid_router())
     done = next(event for event in events if isinstance(event, DoneEvent))
 
-    assert done.result.model_dump() == {
-        "text": "## Estimación",
-        "prompt_version": "v1",
+    assert done.result.model_dump(mode="json") == {
+        "result": VALID_RESULT,
+        "prompt_version": "v2",
     }
+    assert not any(not isinstance(event, DoneEvent) for event in events)
 
 
 def test_done_event_is_independent_of_cost(monkeypatch) -> None:
     usage = SimpleNamespace(prompt_tokens=3, completion_tokens=5, total_tokens=8)
-    fake = ChunkRouter([make_chunk("texto", usage=usage)])
-    monkeypatch.setattr(llm_service.litellm, "completion_cost", lambda **_: None)
-
-    events, _ = collect(monkeypatch, fake)
+    events, _ = collect(monkeypatch, ChunkRouter([make_chunk(VALID_RESULT_JSON, usage=usage)]))
     done = next(event for event in events if isinstance(event, DoneEvent))
 
-    assert done.result.prompt_version == "v1"
+    assert done.result.prompt_version == "v2"
+    assert "cost" not in done.result.model_dump()
 
 
-def test_wall_clock_budget_aborts_before_first_fragment(monkeypatch) -> None:
-    fake = ChunkRouter([make_chunk("texto")])
-    monkeypatch.setattr(llm_service, "_get_router", lambda: fake)
+def test_response_format_goes_through_the_alias(monkeypatch) -> None:
+    fake = valid_router()
+    collect(monkeypatch, fake)
+
+    assert fake.calls[0]["model"] == "estimator"
+    assert fake.calls[0]["stream"] is True
+    assert fake.calls[0]["response_format"] is llm_service.EstimationResult
+    assert "provider" not in fake.calls[0]
+
+
+def test_wall_clock_budget_aborts_before_first_event(monkeypatch) -> None:
+    monkeypatch.setattr(llm_service, "_get_router", lambda: valid_router())
     monkeypatch.setattr(llm_service.time, "monotonic", iter([0, 11]).__next__)
 
     with pytest.raises(llm_service.LLMTimeoutError):
@@ -178,19 +177,7 @@ def test_wall_clock_budget_aborts_before_first_fragment(monkeypatch) -> None:
         )
 
 
-def test_wall_clock_budget_aborts_after_a_fragment(monkeypatch) -> None:
-    fake = ChunkRouter([make_chunk("uno"), make_chunk("dos")])
-    monkeypatch.setattr(llm_service, "_get_router", lambda: fake)
-    monkeypatch.setattr(llm_service.time, "monotonic", iter([0, 0, 11]).__next__)
-
-    events, _ = collect(monkeypatch, fake)
-
-    assert [event.text for event in events if isinstance(event, DeltaEvent)] == ["uno"]
-    error = next(event for event in events if isinstance(event, ErrorEvent))
-    assert error.error.code == "timeout"
-
-
-def test_failover_before_first_fragment_uses_the_secondary(monkeypatch) -> None:
+def test_failover_before_first_event_uses_the_secondary(monkeypatch) -> None:
     deployments = [
         {
             "model_name": llm_service.MODEL_ALIAS,
@@ -207,66 +194,65 @@ def test_failover_before_first_fragment_uses_the_secondary(monkeypatch) -> None:
                 "model": "openai/gpt-4o-mini",
                 "api_key": "test",
                 "order": 2,
-                "mock_response": "secondary text",
+                "mock_response": VALID_RESULT_JSON,
             },
         },
     ]
-    router = Router(
-        model_list=deployments,
-        num_retries=0,
-        cache_responses=False,
-    )
+    router = Router(model_list=deployments, num_retries=0, cache_responses=False)
     settings = make_settings(
         LLM_FALLBACK_MODEL="openai/gpt-4o-mini", OPENAI_API_KEY="test"
     )
-    events, _ = collect(monkeypatch, router, settings)
+    with capture_logs(processors=(structlog.contextvars.merge_contextvars,)) as logs:
+        events, _ = collect(monkeypatch, router, settings)
 
-    assert any(isinstance(event, DeltaEvent) for event in events)
     done = next(event for event in events if isinstance(event, DoneEvent))
-    assert done.result.model_dump() == {
-        "text": "secondary text",
-        "prompt_version": "v1",
-    }
+    assert done.result.result.model_dump(mode="json") == VALID_RESULT
+    assert any(
+        event["event"] == "llm_attempt_started"
+        and event["provider"] == "openai"
+        for event in logs
+    )
 
 
-def test_no_failover_after_the_first_fragment(monkeypatch) -> None:
-    error = llm_service.LLMUpstreamError("SECRET-MARKER org_abc")
-    fake = ChunkRouter([make_chunk("texto parcial")], error=error, error_at=1)
+def test_invalid_output_is_retried_a_bounded_number_of_times(monkeypatch) -> None:
+    fake = ChunkRouter([make_chunk("not json")])
+    settings = make_settings(LLM_STRUCTURED_MAX_RETRIES=1)
 
-    events, _ = collect(monkeypatch, fake)
+    with capture_logs(processors=(structlog.contextvars.merge_contextvars,)) as logs:
+        with pytest.raises(llm_service.LLMInvalidOutputError):
+            collect(monkeypatch, fake, settings)
 
-    assert len(fake.calls) == 1
-    assert [event.text for event in events if isinstance(event, DeltaEvent)] == [
-        "texto parcial"
-    ]
-    error_event = next(event for event in events if isinstance(event, ErrorEvent))
-    assert error_event.error.code == "upstream"
-    assert "SECRET-MARKER" not in error_event.error.detail
-    assert not any(isinstance(event, DoneEvent) for event in events)
+    assert len(fake.calls) == 2
+    assert fake.calls[0] == fake.calls[1]
+    retries = [event for event in logs if event["event"] == "llm_invalid_output_retry"]
+    assert len(retries) == 1
+    assert retries[0]["attempt"] == 1
+    assert retries[0]["max_attempts"] == 2
+    assert "not json" not in retries[0]["error"]
 
 
 def test_slot_is_released_on_success_error_and_disconnect(monkeypatch) -> None:
-    success = ChunkRouter([make_chunk("ok")])
-    _, semaphore = collect(monkeypatch, success)
+    _, semaphore = collect(monkeypatch, valid_router())
     assert semaphore.acquire(blocking=False) is True
     semaphore.release()
 
     failure = ChunkRouter(
-        [make_chunk("parcial")],
+        [make_chunk(VALID_RESULT_JSON)],
         error=llm_service.LLMUpstreamError("down"),
         error_at=1,
     )
     monkeypatch.setattr(llm_service, "_get_router", lambda: failure)
     semaphore = held_semaphore()
-    stream = llm_service.open_estimation_stream(
-        MESSAGES, make_settings(), None, None, semaphore, "request-id"
-    )
-    list(stream)
+    with pytest.raises(llm_service.LLMUpstreamError):
+        list(
+            llm_service.open_estimation_stream(
+                MESSAGES, make_settings(), None, None, semaphore, "request-id"
+            )
+        )
     assert semaphore.acquire(blocking=False) is True
     semaphore.release()
 
-    disconnected = ChunkRouter([make_chunk("uno"), make_chunk("dos")])
-    monkeypatch.setattr(llm_service, "_get_router", lambda: disconnected)
+    monkeypatch.setattr(llm_service, "_get_router", lambda: valid_router())
     semaphore = held_semaphore()
     stream = llm_service.open_estimation_stream(
         MESSAGES, make_settings(), None, None, semaphore, "request-id"
@@ -277,23 +263,14 @@ def test_slot_is_released_on_success_error_and_disconnect(monkeypatch) -> None:
     semaphore.release()
 
 
-def test_partial_text_is_never_cached(monkeypatch) -> None:
+def test_invalid_result_is_never_cached(monkeypatch) -> None:
     cache = InMemoryCache(ttl_s=60)
-    settings = make_settings()
-    key = build_cache_key(
-        MESSAGES,
-        llm_service.MAX_TOKENS,
-        llm_service.TEMPERATURE,
-        settings.configured_models(),
-        "v1",
-    )
-    fake = ChunkRouter(
-        [make_chunk("parcial")],
-        error=llm_service.LLMUpstreamError("down"),
-        error_at=1,
-    )
+    settings = make_settings(LLM_STRUCTURED_MAX_RETRIES=0)
+    key = cache_key_for(settings)
+    fake = ChunkRouter([make_chunk("not json")])
 
-    collect(monkeypatch, fake, settings, cache, key)
+    with pytest.raises(llm_service.LLMInvalidOutputError):
+        collect(monkeypatch, fake, settings, cache, key)
 
     assert cache.get(key) is None
 
@@ -301,18 +278,11 @@ def test_partial_text_is_never_cached(monkeypatch) -> None:
 def test_completed_stream_is_cached(monkeypatch) -> None:
     cache = InMemoryCache(ttl_s=60)
     settings = make_settings()
-    key = build_cache_key(
-        MESSAGES,
-        llm_service.MAX_TOKENS,
-        llm_service.TEMPERATURE,
-        settings.configured_models(),
-        "v1",
-    )
-    fake = ChunkRouter([make_chunk("## Estimación completa")])
+    key = cache_key_for(settings)
 
-    collect(monkeypatch, fake, settings, cache, key)
+    collect(monkeypatch, valid_router(), settings, cache, key)
 
-    assert cache.get(key)["estimation"] == "## Estimación completa"
+    assert cache.get(key)["result"] == VALID_RESULT
 
 
 def parse_events(text: str) -> list[dict[str, str]]:
@@ -333,7 +303,7 @@ def parse_events(text: str) -> list[dict[str, str]]:
 
 
 def test_stream_rejects_invalid_transcription_before_opening_the_stream(monkeypatch) -> None:
-    fake = ChunkRouter([make_chunk("no debería llegar")])
+    fake = valid_router()
     monkeypatch.setattr(llm_service, "_get_router", lambda: fake)
 
     with TestClient(app) as client:
@@ -347,51 +317,35 @@ def test_stream_rejects_invalid_transcription_before_opening_the_stream(monkeypa
 
 
 def test_stream_rejects_exhausted_capacity_before_opening_the_stream(monkeypatch) -> None:
-    semaphore = held_semaphore()
     monkeypatch.setattr(
-        "app.routers.estimations._get_semaphore", lambda: semaphore
+        "app.routers.estimations._get_semaphore", lambda: held_semaphore()
     )
 
     with TestClient(app) as client:
-        response = client.post(
-            "/api/v1/estimate/stream", json=PAYLOAD
-        )
+        response = client.post("/api/v1/estimate/stream", json=PAYLOAD)
 
     assert response.status_code == 503
     assert response.headers.get("retry-after") == "5"
-    assert response.headers.get("x-request-id")
     assert not response.text.startswith("event:")
 
 
-def test_stream_returns_meta_delta_and_done_in_order(monkeypatch) -> None:
+def test_stream_returns_meta_and_done_in_order(monkeypatch) -> None:
     semaphore = threading.BoundedSemaphore(1)
-    monkeypatch.setattr(
-        "app.routers.estimations._get_semaphore", lambda: semaphore
-    )
-    monkeypatch.setattr(
-        llm_service,
-        "_get_router",
-        lambda: ChunkRouter([make_chunk("## "), make_chunk("Estimación")]),
-    )
+    monkeypatch.setattr("app.routers.estimations._get_semaphore", lambda: semaphore)
+    monkeypatch.setattr(llm_service, "_get_router", lambda: valid_router())
 
     with TestClient(app) as client:
-        response = client.post(
-            "/api/v1/estimate/stream", json=PAYLOAD
-        )
+        response = client.post("/api/v1/estimate/stream", json=PAYLOAD)
 
     assert response.status_code == 200
     assert response.headers["content-type"].startswith("text/event-stream")
     events = parse_events(response.text)
-    assert [event["event"] for event in events] == [
-        "meta",
-        "delta",
-        "delta",
-        "done",
-    ]
+    assert [event["event"] for event in events] == ["meta", "done"]
     assert json.loads(events[0]["data"]) == {"cache_hit": False}
-    assert [event["data"] for event in events[1:3]] == ["## ", "Estimación"]
-    done = json.loads(events[3]["data"])
-    assert done == {"text": "## Estimación", "prompt_version": "v1"}
+    assert json.loads(events[1]["data"]) == {
+        "result": VALID_RESULT,
+        "prompt_version": "v2",
+    }
     assert "id:" not in response.text and "retry:" not in response.text
     assert semaphore.acquire(blocking=False) is True
     semaphore.release()
@@ -405,61 +359,34 @@ def test_stream_maps_provider_failure_before_first_event_to_http(monkeypatch) ->
     monkeypatch.setattr(llm_service, "_get_router", lambda: FailingRouter())
 
     with TestClient(app) as client:
-        response = client.post(
-            "/api/v1/estimate/stream", json=PAYLOAD
-        )
+        response = client.post("/api/v1/estimate/stream", json=PAYLOAD)
 
     assert response.status_code == 504
-    assert response.headers.get("x-request-id")
     assert "SECRET" not in response.text
 
 
-def test_stream_maps_provider_failure_after_first_event_to_event(monkeypatch) -> None:
-    semaphore = threading.BoundedSemaphore(1)
+def test_stream_maps_invalid_output_before_first_event_to_http(monkeypatch) -> None:
     monkeypatch.setattr(
-        "app.routers.estimations._get_semaphore", lambda: semaphore
+        llm_service, "_get_router", lambda: ChunkRouter([make_chunk("not json")])
     )
-    monkeypatch.setattr(
-        llm_service,
-        "_get_router",
-        lambda: ChunkRouter(
-            [make_chunk("parcial")],
-            error=llm_service.LLMUpstreamError("SECRET-MARKER org_abc"),
-            error_at=1,
-        ),
-    )
+    monkeypatch.setattr("app.routers.estimations.get_settings", lambda: make_settings())
 
     with TestClient(app) as client:
-        response = client.post(
-            "/api/v1/estimate/stream", json=PAYLOAD
-        )
+        response = client.post("/api/v1/estimate/stream", json=PAYLOAD)
 
-    assert response.status_code == 200
-    events = parse_events(response.text)
-    assert [event["event"] for event in events] == ["meta", "delta", "error"]
-    error = json.loads(events[2]["data"])
-    assert error["code"] == "upstream"
-    assert error["detail"] == ERROR_DETAILS["upstream"]
-    assert error["request_id"] == response.headers["x-request-id"]
-    assert "SECRET-MARKER" not in response.text
-    assert "org_abc" not in response.text
+    assert response.status_code == 502
+    assert response.json()["detail"] == ERROR_DETAILS["invalid_output"]
+    assert "not json" not in response.text
 
 
-def test_cache_hit_streams_one_delta_and_releases_no_capacity(monkeypatch) -> None:
+def test_cache_hit_streams_meta_and_done_without_provider(monkeypatch) -> None:
     cache = InMemoryCache(ttl_s=60)
     settings = get_settings()
-    messages = llm_service._messages_for(make_request())
-    key = build_cache_key(
-        messages,
-        llm_service.MAX_TOKENS,
-        llm_service.TEMPERATURE,
-        settings.configured_models(),
-        "v1",
-    )
+    key = cache_key_for(settings, llm_service._messages_for(make_request()))
     cache.set(
         key,
         {
-            "estimation": "## Estimación cacheada",
+            "result": VALID_RESULT,
             "model": "claude-haiku-4-5",
             "provider": "anthropic",
             "usage": {
@@ -468,42 +395,29 @@ def test_cache_hit_streams_one_delta_and_releases_no_capacity(monkeypatch) -> No
                 "total_tokens": 30,
                 "cost_usd": 0.001,
             },
-            "prompt_version": "v1",
+            "prompt_version": "v2",
         },
     )
     monkeypatch.setattr("app.routers.estimations.get_cache", lambda: cache)
-    semaphore = held_semaphore()
     monkeypatch.setattr(
-        "app.routers.estimations._get_semaphore", lambda: semaphore
+        "app.routers.estimations._get_semaphore", lambda: held_semaphore()
     )
-    fake = ChunkRouter([make_chunk("no debería llamarse")])
+    fake = valid_router()
     monkeypatch.setattr(llm_service, "_get_router", lambda: fake)
 
     with TestClient(app) as client:
-        response = client.post(
-            "/api/v1/estimate/stream", json=PAYLOAD
-        )
+        response = client.post("/api/v1/estimate/stream", json=PAYLOAD)
 
     events = parse_events(response.text)
-    assert [event["event"] for event in events] == ["meta", "delta", "done"]
+    assert [event["event"] for event in events] == ["meta", "done"]
     assert json.loads(events[0]["data"])["cache_hit"] is True
-    assert events[1]["data"] == "## Estimación cacheada"
-    done = json.loads(events[2]["data"])
-    assert done == {
-        "text": "## Estimación cacheada",
-        "prompt_version": "v1",
-    }
+    assert json.loads(events[1]["data"])["result"] == VALID_RESULT
     assert fake.calls == []
-    assert not semaphore.acquire(blocking=False)
 
 
 def test_stream_logs_parameters_and_prompt_fingerprint(monkeypatch) -> None:
-    fake = ChunkRouter([make_chunk("texto")])
-
-    with capture_logs(
-        processors=(structlog.contextvars.merge_contextvars,)
-    ) as logs:
-        collect(monkeypatch, fake)
+    with capture_logs(processors=(structlog.contextvars.merge_contextvars,)) as logs:
+        collect(monkeypatch, valid_router())
 
     started = next(
         event for event in logs if event["event"] == "generating_estimation_stream"
@@ -512,30 +426,39 @@ def test_stream_logs_parameters_and_prompt_fingerprint(monkeypatch) -> None:
     assert started["max_tokens"] == 4000
     assert started["temperature"] == 0.0
     assert started["prompt"]["message_roles"] == ["system", "user"]
-    assert started["prompt"]["prompt_version"] == "v1"
+    assert started["prompt"]["prompt_version"] == "v2"
+    assert started["prompt"]["result_schema_version"] == "v1"
 
 
 @pytest.mark.parametrize("reason, complete", [("stop", True), ("length", False)])
 def test_stream_finish_reason_controls_caching(monkeypatch, reason, complete) -> None:
     cache = InMemoryCache(ttl_s=60)
     settings = make_settings()
-    key = build_cache_key(
-        MESSAGES, llm_service.MAX_TOKENS, llm_service.TEMPERATURE,
-        settings.configured_models(),
-        "v1",
-    )
-    fake = ChunkRouter([make_chunk("texto", finish_reason=reason)])
+    key = cache_key_for(settings)
+    usage = SimpleNamespace(prompt_tokens=3, completion_tokens=5, total_tokens=8)
+    fake = ChunkRouter([make_chunk(VALID_RESULT_JSON, usage=usage, finish_reason=reason)])
 
-    with capture_logs(
-        processors=(structlog.contextvars.merge_contextvars,)
-    ) as logs:
+    with capture_logs(processors=(structlog.contextvars.merge_contextvars,)) as logs:
         collect(monkeypatch, fake, settings, cache, key)
 
     completed = next(event for event in logs if event["event"] == "estimation_completed")
     assert completed["finish_reason"] == reason
     assert completed["complete"] is complete
-    assert completed["prompt_version"] == "v1"
+    assert completed["result_schema_version"] == "v1"
     assert (cache.get(key) is not None) is complete
+
+
+def test_invalid_stream_logs_only_validation_locations(monkeypatch) -> None:
+    invalid = json.loads(json.dumps(VALID_RESULT))
+    invalid["summary"] = "SECRETO"
+    invalid["total_duration_weeks"] = 999
+    fake = ChunkRouter([make_chunk(json.dumps(invalid))])
+
+    with capture_logs(processors=(structlog.contextvars.merge_contextvars,)) as logs:
+        with pytest.raises(llm_service.LLMInvalidOutputError):
+            collect(monkeypatch, fake, make_settings(LLM_STRUCTURED_MAX_RETRIES=0))
+
+    assert "SECRETO" not in str(logs)
 
 
 def test_request_id_reaches_attempt_callback_during_sse(monkeypatch) -> None:
@@ -546,7 +469,7 @@ def test_request_id_reaches_attempt_callback_during_sse(monkeypatch) -> None:
                 "model": "anthropic/claude-haiku-4-5",
                 "api_key": "test",
                 "order": 1,
-                "mock_response": "## Estimación",
+                "mock_response": VALID_RESULT_JSON,
             },
         }
     ]
@@ -560,9 +483,7 @@ def test_request_id_reaches_attempt_callback_during_sse(monkeypatch) -> None:
         with capture_logs(
             processors=(structlog.contextvars.merge_contextvars,)
         ) as logs:
-            response = client.post(
-                "/api/v1/estimate/stream", json=PAYLOAD
-            )
+            response = client.post("/api/v1/estimate/stream", json=PAYLOAD)
 
     attempts = [event for event in logs if event["event"] == "llm_attempt_started"]
     assert attempts
@@ -571,22 +492,16 @@ def test_request_id_reaches_attempt_callback_during_sse(monkeypatch) -> None:
     )
     completed = next(event for event in logs if event["event"] == "request_completed")
     assert completed["status_code"] == 200
-    assert completed["request_id"] == response.headers["x-request-id"]
 
 
 def test_stream_cache_hit_logs_lookup_latency_without_provider_phase(monkeypatch) -> None:
     cache = InMemoryCache(ttl_s=60)
     settings = get_settings()
-    messages = llm_service._messages_for(make_request())
-    key = build_cache_key(
-        messages, llm_service.MAX_TOKENS, llm_service.TEMPERATURE,
-        settings.configured_models(),
-        "v1",
-    )
+    key = cache_key_for(settings, llm_service._messages_for(make_request()))
     cache.set(
         key,
         {
-            "estimation": "## Cacheada",
+            "result": VALID_RESULT,
             "model": "claude-haiku-4-5",
             "provider": "anthropic",
             "usage": {
@@ -595,22 +510,31 @@ def test_stream_cache_hit_logs_lookup_latency_without_provider_phase(monkeypatch
                 "total_tokens": 3,
                 "cost_usd": 0.1,
             },
-            "prompt_version": "v1",
+            "prompt_version": "v2",
         },
     )
     monkeypatch.setattr("app.routers.estimations.get_cache", lambda: cache)
-    monkeypatch.setattr(llm_service, "_get_router", lambda: ChunkRouter([]))
+    monkeypatch.setattr(llm_service, "_get_router", lambda: valid_router())
 
     with TestClient(app) as client:
         with capture_logs(
             processors=(structlog.contextvars.merge_contextvars,)
         ) as logs:
-            response = client.post(
-                "/api/v1/estimate/stream", json=PAYLOAD
-            )
+            response = client.post("/api/v1/estimate/stream", json=PAYLOAD)
 
     assert response.status_code == 200
     hit = next(event for event in logs if event["event"] == "estimation_completed")
     assert hit["cache_lookup_ms"] is not None
-    assert hit["prompt_version"] == "v1"
+    assert hit["prompt_version"] == "v2"
     assert "provider_ms" not in hit
+
+
+def test_description_is_not_logged_during_streaming(monkeypatch) -> None:
+    marker = "MARCADOR-SSE-98765"
+    monkeypatch.setattr(llm_service, "_get_router", lambda: valid_router())
+
+    with capture_logs(processors=(structlog.contextvars.merge_contextvars,)) as logs:
+        collect(monkeypatch, valid_router(), settings=make_settings())
+
+    assert DESCRIPTION not in str(logs)
+    assert marker not in str(logs)

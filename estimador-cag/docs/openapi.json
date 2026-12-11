@@ -12,7 +12,7 @@
           "estimations"
         ],
         "summary": "Create Estimation",
-        "description": "Receive a typed estimation request and return text plus its prompt version.",
+        "description": "Receive a typed estimation request and return the validated structured result.",
         "operationId": "create_estimation_api_v1_estimate_post",
         "requestBody": {
           "content": {
@@ -54,7 +54,7 @@
           "estimations"
         ],
         "summary": "Create Estimation Stream",
-        "description": "Estimación progresiva con Server-Sent Events. Eventos, en orden: `meta` con `cache_hit`; `delta` con fragmentos de markdown en texto crudo; `done` con text y prompt_version; o `error` con code, detail y request_id si el proveedor falla despues del primer fragmento. El cliente debe usar fetch con ReadableStream: EventSource no permite POST. No se emiten los campos SSE id ni retry porque el stream no es reanudable.",
+        "description": "Estimación estructurada con Server-Sent Events. Eventos, en orden: `meta` con `cache_hit`; `done` con result y prompt_version; o `error` con code, detail y request_id si el proveedor falla despues del primer evento. No se emiten eventos `delta`: el resultado se valida completo antes del primer evento. El cliente debe usar fetch con ReadableStream: EventSource no permite POST. No se emiten los campos SSE id ni retry porque el stream no es reanudable.",
         "operationId": "create_estimation_stream_api_v1_estimate_stream_post",
         "requestBody": {
           "content": {
@@ -169,10 +169,9 @@
       },
       "EstimationResponse": {
         "properties": {
-          "text": {
-            "type": "string",
-            "title": "Text",
-            "description": "Generated software estimation in markdown"
+          "result": {
+            "$ref": "#/components/schemas/EstimationResult",
+            "description": "Validated structured estimation"
           },
           "prompt_version": {
             "type": "string",
@@ -182,11 +181,54 @@
         },
         "type": "object",
         "required": [
-          "text",
+          "result",
           "prompt_version"
         ],
         "title": "EstimationResponse",
-        "description": "Public HTTP response: generated text and the version of the prompt used."
+        "description": "Public HTTP response: validated result and the version of the prompt used."
+      },
+      "EstimationResult": {
+        "properties": {
+          "summary": {
+            "type": "string",
+            "title": "Summary",
+            "description": "Short narrative summary of the estimation"
+          },
+          "total_duration_weeks": {
+            "type": "integer",
+            "title": "Total Duration Weeks",
+            "description": "Estimated total duration in weeks"
+          },
+          "total_cost_eur": {
+            "type": "integer",
+            "title": "Total Cost Eur",
+            "description": "Estimated total cost in EUR"
+          },
+          "confidence_pct": {
+            "type": "integer",
+            "title": "Confidence Pct",
+            "description": "Overall confidence, 0 to 100"
+          },
+          "phases": {
+            "items": {
+              "$ref": "#/components/schemas/Phase"
+            },
+            "type": "array",
+            "title": "Phases",
+            "description": "Breakdown of the project into phases"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "summary",
+          "total_duration_weeks",
+          "total_cost_eur",
+          "confidence_pct",
+          "phases"
+        ],
+        "title": "EstimationResult",
+        "description": "Structured estimation returned by the service and consumed by the UI."
       },
       "HTTPValidationError": {
         "properties": {
@@ -209,6 +251,49 @@
           "narrative"
         ],
         "title": "OutputFormat"
+      },
+      "Phase": {
+        "properties": {
+          "name": {
+            "type": "string",
+            "title": "Name",
+            "description": "Short name of the project phase"
+          },
+          "duration_weeks": {
+            "type": "integer",
+            "title": "Duration Weeks",
+            "description": "Estimated duration of the phase in weeks"
+          },
+          "cost_eur": {
+            "type": "integer",
+            "title": "Cost Eur",
+            "description": "Estimated cost of the phase in EUR"
+          },
+          "confidence_pct": {
+            "type": "integer",
+            "title": "Confidence Pct",
+            "description": "Confidence in the phase estimate, 0 to 100"
+          },
+          "assumptions": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "title": "Assumptions",
+            "description": "Assumptions behind the phase estimate"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "name",
+          "duration_weeks",
+          "cost_eur",
+          "confidence_pct",
+          "assumptions"
+        ],
+        "title": "Phase",
+        "description": "One phase of a structured estimation.\n\nRanges are enforced locally, not in the schema sent to the provider:\nAnthropic rejects numeric constraints in the wire JSON Schema."
       },
       "ProjectType": {
         "type": "string",

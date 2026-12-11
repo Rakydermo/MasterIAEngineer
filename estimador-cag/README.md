@@ -1,8 +1,8 @@
 # Estimador CAG
 
-API FastAPI que recibe una petición tipada con la descripción de un proyecto y devuelve una estimación de software generada por un LLM. El prompt es un artefacto de software: plantillas Jinja2 versionadas en `app/prompts/estimation/v1/`, renderizadas por un loader antes de llamar al proveedor. Usa arquitectura CAG (Cache-Augmented Generation): sin base de datos, sin retrieval y sin persistir descripciones; el contexto son ejemplos estáticos incluidos en la plantilla. Opcionalmente cachea las estimaciones ya generadas para servirlas ante una petición idéntica.
+API FastAPI que recibe una petición tipada con la descripción de un proyecto y devuelve una estimación de software estructurada y validada generada por un LLM. El prompt es un artefacto de software: plantillas Jinja2 versionadas en `app/prompts/estimation/v2/` (versión por defecto; `v1` se conserva), renderizadas por un loader antes de llamar al proveedor. Usa arquitectura CAG (Cache-Augmented Generation): sin base de datos, sin retrieval y sin persistir descripciones; el contexto son ejemplos estáticos incluidos en la plantilla. Opcionalmente cachea las estimaciones ya generadas para servirlas ante una petición idéntica.
 
-La invocación al proveedor pasa por `litellm.Router` bajo un nombre lógico de modelo (`estimator`), con failover ordenado, tiempo acotado por intento y concurrencia limitada.
+La invocación al proveedor pasa por `litellm.Router` bajo un nombre lógico de modelo (`estimator`), con failover ordenado, tiempo acotado por intento y concurrencia limitada. La salida es estructurada: se pasa `response_format=EstimationResult` al Router y la respuesta se valida con el mismo modelo Pydantic, sin Instructor ni SDK de proveedor. Los límites numéricos y la coherencia de totales se comprueban en validadores locales, no en el esquema enviado al proveedor. Si un despliegue configurado no puede recibir el esquema, el arranque falla con un error explícito en lugar de degradar a texto.
 
 ## Requisitos
 
@@ -34,6 +34,8 @@ La invocación al proveedor pasa por `litellm.Router` bajo un nombre lógico de 
 
 La documentación interactiva queda en `http://127.0.0.1:8000/docs`.
 
+El Router se construye al arrancar: si algún despliegue configurado no soporta salida estructurada, el arranque falla (`llm_router_startup_failed`) en lugar de degradar a texto en silencio.
+
 ## Variables de entorno
 
 | Variable | Obligatoria | Por defecto | Descripción |
@@ -47,6 +49,7 @@ La documentación interactiva queda en `http://127.0.0.1:8000/docs`.
 | `LLM_WRITE_TIMEOUT_S` | no | `10` | Timeout de escritura por intento |
 | `LLM_POOL_TIMEOUT_S` | no | `5` | Timeout de espera de conexión del pool |
 | `LLM_MAX_RETRIES` | no | `0` | Reintentos contra el mismo despliegue; con `0` el fallback es el reintento |
+| `LLM_STRUCTURED_MAX_RETRIES` | no | `1` | Reintentos acotados cuando la respuesta no supera la validación estructurada; repiten la misma petición sin mensajes de corrección. Debe ser `>= 0` |
 | `LLM_MAX_CONCURRENCY` | no | `8` | Llamadas simultáneas al proveedor; al superarlo se responde `503` |
 | `LLM_STREAM_MAX_DURATION_S` | no | `LLM_READ_TIMEOUT_S * (despliegues + reintentos)` | Presupuesto total de una petición en streaming; debe ser `> 0` |
 | `CACHE_ENABLED` | no | `false` | Activa el cache exacto de estimaciones |
@@ -61,21 +64,21 @@ La documentación interactiva queda en `http://127.0.0.1:8000/docs`.
 
 ## Prompts versionados
 
-`app/prompts/loader.py` expone `render_estimation_prompt(request, version="v1") -> (system, user)`. Cada versión es un directorio con `system.j2`, `user.j2` y `examples.j2`. El loader usa `StrictUndefined`, `trim_blocks=True` y `lstrip_blocks=True`: una variable ausente provoca un error explícito en lugar de renderizar una cadena vacía. `system.j2` contiene bloques condicionales según `output_format` y `detail_level`, e incluye los ejemplos con `{% include "examples.j2" %}`.
+`app/prompts/loader.py` expone `render_estimation_prompt(request, version="v2") -> (system, user)`. Cada versión es un directorio con `system.j2`, `user.j2` y `examples.j2`. El loader usa `StrictUndefined`, `trim_blocks=True` y `lstrip_blocks=True`: una variable ausente provoca un error explícito en lugar de renderizar una cadena vacía. `system.j2` contiene bloques condicionales según `output_format` y `detail_level`, e incluye los ejemplos con `{% include "examples.j2" %}`. La versión `v2` pide los campos del `EstimationResult` (resumen, totales, confianza y fases con supuestos) en lugar de tablas markdown, y es la versión por defecto; `v1` permanece intacta con sus tests golden.
 
-Para añadir `v2`, copia el directorio `v1`, edita las plantillas y cambia la versión por defecto en una sola línea. La versión efectiva viaja en `prompt_version`, en la huella del log y en la clave de cache, así que dos versiones no pueden compartir una respuesta cacheada. Los `.j2` se empaquetan con el servicio y se resuelven desde el paquete, no desde el directorio de trabajo.
+Para añadir una versión nueva, copia el directorio, edita las plantillas y cambia la versión por defecto en una sola línea. La versión efectiva viaja en `prompt_version`, en la huella del log y en la clave de cache, así que dos versiones no pueden compartir una respuesta cacheada. Los `.j2` se empaquetan con el servicio y se resuelven desde el paquete, no desde el directorio de trabajo.
 
 Los tests de plantilla comprueban el compilador: rama elegida por enum, inclusión de ejemplos, fallo ante variable ausente y texto golden por versión. No comprueban que el modelo obedezca el formato ni que la estimación sea correcta.
 
 ## Cache exacto
 
-Con `CACHE_ENABLED=true` el servicio guarda cada estimación y la reutiliza cuando la petición es idéntica: misma descripción (ignorando diferencias de espacios), mismos parámetros tipados, mismo prompt renderizado, misma versión del prompt, mismo `max_tokens`, misma `temperature` y misma lista de despliegues. La clave es un hash de todo eso, así que cambiar las plantillas o el modelo invalida el cache automáticamente. El backend por defecto es Redis; con `CACHE_BACKEND=memory` el cache vive solo en el proceso, sin depender de Redis.
+Con `CACHE_ENABLED=true` el servicio guarda cada estimación y la reutiliza cuando la petición es idéntica: misma descripción (ignorando diferencias de espacios), mismos parámetros tipados, mismo prompt renderizado, misma versión del prompt, misma versión del esquema de salida y mismo formato de respuesta, mismo `max_tokens`, misma `temperature` y misma lista de despliegues. La clave es un hash de todo eso, así que cambiar las plantillas o el modelo invalida el cache automáticamente. El backend por defecto es Redis; con `CACHE_BACKEND=memory` el cache vive solo en el proceso, sin depender de Redis.
 
 - La llamada fija `temperature=0` para que un hit devuelva el mismo contenido que generaría un miss.
 - Un hit no consume concurrencia: se resuelve antes del semáforo.
 - Si Redis falla o supera `CACHE_TIMEOUT_MS`, el servicio registra `cache_unavailable` y continúa como un miss. Con `CACHE_ENABLED=false` (por defecto) no se consulta Redis y el arranque no depende de él.
 - Las respuestas truncadas por `max_tokens` no se almacenan.
-- La versión del formato de cache se elevó a `3`; las entradas de contratos anteriores se ignoran.
+- La versión del payload de cache se elevó a `4` y cambió el prefijo de clave; las entradas de contratos anteriores (texto) se tratan como miss y nunca se sirven como `result`.
 
 ## Logging y trazabilidad
 
@@ -86,11 +89,13 @@ Con `CACHE_ENABLED=true` el servicio guarda cada estimación y la reutiliza cuan
 | `request_completed` | `method`, `path`, `status_code`, `duration_ms`, `request_id` |
 | `generating_estimation` / `generating_estimation_stream` | `model_alias`, `models`, `max_tokens`, `temperature`, `prompt` |
 | `llm_attempt_started` | `provider`, `model`, `deployment`, `retries`, `fallbacks` |
-| `llm_response_received` | `provider`, `model`, tokens, `cost_usd`, `finish_reason` |
-| `estimation_completed` | `outcome`, `cache_hit`, `duration_ms`, `prompt_version`, tokens, `cost_usd`, `finish_reason`, `complete`, `deployment`, `retries`, `fallback` |
+| `llm_response_received` | `provider`, `model`, tokens, `cost_usd`, `finish_reason`, `result_schema_version` |
+| `llm_invalid_output_retry` | `attempt`, `max_attempts`, `error` (solo `loc:type`, nunca el contenido rechazado), `result_schema_version` |
+| `llm_router_startup_failed` | `error_type`, `error` (arranque abortado por despliegue sin soporte de salida estructurada) |
+| `estimation_completed` | `outcome`, `cache_hit`, `duration_ms`, `prompt_version`, `result_schema_version`, `structured_attempts` (1 = válido al primer intento), tokens, `cost_usd`, `finish_reason`, `complete`, `deployment`, `retries`, `fallback` |
 | `estimation_failed` | `error_type`, `error`, `provider`, `model`, `deployment`, latencias |
 
-El campo `prompt` es una huella: roles, longitudes de mensaje, `sha256` del contenido normalizado y versión de la plantilla. La descripción y la estimación **no se escriben en el log**.
+El campo `prompt` es una huella: roles, longitudes de mensaje, `sha256` del contenido normalizado, versión de la plantilla y versión del esquema de salida. La descripción y la estimación **no se escriben en el log**.
 
 ## Endpoints
 
@@ -125,29 +130,37 @@ curl -X POST http://127.0.0.1:8000/api/v1/estimate \
 - `detail_level`: `summary`, `medium`, `detailed`
 - `output_format`: `phases_table`, `line_items`, `narrative`
 
-La respuesta solo contiene `text` (markdown) y `prompt_version`:
+La respuesta solo contiene `result` (objeto `EstimationResult` validado: `summary`, `total_duration_weeks`, `total_cost_eur`, `confidence_pct` y `phases`, cada fase con `name`, `duration_weeks`, `cost_eur`, `confidence_pct` y `assumptions`) y `prompt_version`:
 
 ```json
 {
-  "text": "## Plataforma de inventario\n\n| Fase | Tareas | Horas | Coste (EUR) |\n...",
-  "prompt_version": "v1"
+  "result": {
+    "summary": "Plataforma de inventario con alertas",
+    "total_duration_weeks": 10,
+    "total_cost_eur": 12000,
+    "confidence_pct": 80,
+    "phases": [
+      {"name": "Design", "duration_weeks": 4, "cost_eur": 4000, "confidence_pct": 90, "assumptions": ["..."]},
+      {"name": "Build", "duration_weeks": 6, "cost_eur": 8000, "confidence_pct": 70, "assumptions": ["..."]}
+    ]
+  },
+  "prompt_version": "v2"
 }
 ```
 
-Un cuerpo inválido devuelve 422 sin invocar al proveedor.
+Un resultado cuyos totales no cuadren con las fases (tolerancia de una semana y un 5 % del coste), con valores fuera de rango o con campos no declarados se rechaza: se reintenta un número acotado de veces (`LLM_STRUCTURED_MAX_RETRIES`) con la misma petición y, si persiste, se responde `502` con código `invalid_output` sin exponer el contenido rechazado ni cachearlo. Un cuerpo inválido devuelve 422 sin invocar al proveedor.
 
 ### `POST /api/v1/estimate/stream`
 
-Entrega la misma estimación de forma progresiva con `Content-Type: text/event-stream`. El cuerpo es idéntico al de `/api/v1/estimate`.
+Entrega la misma estimación con `Content-Type: text/event-stream`, sin fragmentos de texto: el resultado estructurado se valida íntegramente antes del primer evento y no hay progreso parcial presentable. El cuerpo es idéntico al de `/api/v1/estimate`.
 
 | Evento | `data` | Cuándo |
 |---|---|---|
-| `meta` | `{"cache_hit": false}` (o `true`) | Siempre, antes de cualquier texto |
-| `delta` | fragmento de markdown en texto plano | A medida que el proveedor genera tokens |
-| `done` | `{"text": "...", "prompt_version": "v1"}` | Al terminar correctamente |
-| `error` | `code`, `detail`, `request_id` | Solo si el proveedor falla después del primer `delta` |
+| `meta` | `{"cache_hit": false}` (o `true`) | Siempre, antes de cualquier resultado |
+| `done` | `{"result": {...}, "prompt_version": "v2"}` | Al terminar correctamente, con el objeto validado |
+| `error` | `code`, `detail`, `request_id` | Solo si el proveedor falla después del primer evento (`meta`) |
 
-`EventSource` no es válido aquí: solo hace GET y no puede enviar el cuerpo. Usa `fetch` con `ReadableStream` y parsea los campos `event:` y `data:` de cada frame. No se emiten `id` ni `retry`. Antes del primer evento los fallos son HTTP normales (422, 503 con `Retry-After`, 504, 502 o 500); después llegan como evento `error` y el texto parcial no se cachea.
+No se emiten eventos `delta`. `EventSource` no es válido aquí: solo hace GET y no puede enviar el cuerpo. Usa `fetch` con `ReadableStream` y parsea los campos `event:` y `data:` de cada frame. No se emiten `id` ni `retry`. Antes del primer evento los fallos son HTTP normales (422, 503 con `Retry-After`, 504, 502 —incluido `invalid_output`— o 500); después llegan como evento `error` y el resultado no se cachea.
 
 ### Errores
 
@@ -157,7 +170,7 @@ El campo `detail` es un mensaje fijo: nunca incluye el texto original del provee
 |---|---|---|
 | `422` | Cuerpo inválido o `description` fuera de rango | no |
 | `500` | Credenciales o configuración rechazadas, o fallo no clasificado | no |
-| `502` | El proveedor falla o no se puede conectar | no |
+| `502` | El proveedor falla o no se puede conectar, o la salida no supera la validación (`invalid_output`) tras agotar los reintentos acotados | no |
 | `503` | El proveedor limita la tasa o se agota la concurrencia local | sí, `5` |
 | `504` | El proveedor no responde dentro del presupuesto de tiempo | no |
 
@@ -173,7 +186,7 @@ uv run uvicorn app.main:app --reload
 uv run --group ui streamlit run streamlit_app.py
 ```
 
-La URL base se lee de `UI_API_BASE_URL` y el timeout de `UI_TIMEOUT_S`. El formulario pide la descripción y tres selectores; el envío produce una única petición JSON. La respuesta muestra el markdown y la versión del prompt. Los campos son: descripción entre 20 y 2000 caracteres, tipo de proyecto, nivel de detalle y formato de salida. Cada envío es independiente: no hay historial, panel de contexto, métricas ni repetición.
+La URL base se lee de `UI_API_BASE_URL` y el timeout de `UI_TIMEOUT_S`. El formulario pide la descripción y tres selectores; el envío produce una única petición JSON. La respuesta muestra el resultado estructurado y la versión del prompt: tabla de fases (fase, semanas, coste y confianza, solo con los campos devueltos) cuando se pidió `phases_table`, y el resumen en los demás formatos; si se pidieron fases y el resultado no trae ninguna, se muestra el resumen y se avisa de que no hay fases que tabular. La interfaz no calcula totales propios. Los campos son: descripción entre 20 y 2000 caracteres, tipo de proyecto, nivel de detalle y formato de salida. Cada envío es independiente: no hay historial, panel de contexto, métricas ni repetición.
 
 ## Tests
 
@@ -183,7 +196,7 @@ uv run --group dev --group ui pytest
 uv run ruff check .
 ```
 
-Los tests no llaman a proveedores reales ni necesitan Redis: mockean el Router y usan un cache en memoria. Cubren el renderizado de plantillas, el contrato tipado, la validación 422, el mapeo de errores, el semáforo, el streaming, los logs, `X-Request-ID`, el cache exacto y el formulario con `AppTest`.
+Los tests no llaman a proveedores reales ni necesitan Redis: mockean el Router y usan un cache en memoria. Cubren el esquema de salida (`EstimationResult`: rangos, coherencia de totales, ausencia de restricciones en el wire), el renderizado de plantillas, el contrato tipado, la validación 422, el mapeo de errores (incluido `invalid_output`), el semáforo, el streaming sin `delta`, los logs, `X-Request-ID`, el cache exacto y el formulario con `AppTest`.
 
 ## Estructura
 

@@ -13,7 +13,6 @@ from app.prompts.loader import DEFAULT_PROMPT_VERSION
 from app.schemas.estimation import EstimationRequest, EstimationResponse
 from app.schemas.stream import (
     ERROR_DETAILS,
-    DeltaEvent,
     DoneEvent,
     ErrorCode,
     ErrorEvent,
@@ -27,6 +26,7 @@ from app.services.llm_service import (
     TEMPERATURE,
     LLMCapacityError,
     LLMConfigError,
+    LLMInvalidOutputError,
     LLMRateLimitError,
     LLMServiceError,
     LLMTimeoutError,
@@ -53,6 +53,7 @@ STATUS_BY_CODE: dict[ErrorCode, int] = {
     "capacity": 503,
     "upstream": 502,
     "config": 500,
+    "invalid_output": 502,
 }
 RETRY_CODES = ("rate_limit", "capacity")
 
@@ -66,6 +67,8 @@ def _error_code(exc: LLMServiceError) -> ErrorCode | None:
         return "capacity"
     if isinstance(exc, LLMConfigError):
         return "config"
+    if isinstance(exc, LLMInvalidOutputError):
+        return "invalid_output"
     if isinstance(exc, LLMUpstreamError):
         return "upstream"
     return None
@@ -88,7 +91,7 @@ def _http_error(exc: LLMServiceError) -> HTTPException:
 
 @router.post("/estimate", response_model=EstimationResponse)
 def create_estimation(request: EstimationRequest) -> EstimationResponse:
-    """Receive a typed estimation request and return text plus its prompt version."""
+    """Receive a typed estimation request and return the validated structured result."""
     try:
         result = generate_estimation(request)
     except LLMServiceError as exc:
@@ -103,17 +106,18 @@ def create_estimation(request: EstimationRequest) -> EstimationResponse:
         raise _http_error(exc) from exc
 
     return EstimationResponse(
-        text=result["estimation"], prompt_version=result["prompt_version"]
+        result=result["result"], prompt_version=result["prompt_version"]
     )
 
 
 STREAM_DESCRIPTION = (
-    "Estimación progresiva con Server-Sent Events. Eventos, en orden: "
-    "`meta` con `cache_hit`; `delta` con fragmentos de markdown en texto crudo; "
-    "`done` con text y prompt_version; o `error` con code, detail y "
-    "request_id si el proveedor falla despues del primer fragmento. "
-    "El cliente debe usar fetch con ReadableStream: EventSource no permite POST. "
-    "No se emiten los campos SSE id ni retry porque el stream no es reanudable."
+    "Estimación estructurada con Server-Sent Events. Eventos, en orden: "
+    "`meta` con `cache_hit`; `done` con result y prompt_version; o `error` con "
+    "code, detail y request_id si el proveedor falla despues del primer evento. "
+    "No se emiten eventos `delta`: el resultado se valida completo antes del "
+    "primer evento. El cliente debe usar fetch con ReadableStream: EventSource "
+    "no permite POST. No se emiten los campos SSE id ni retry porque el stream "
+    "no es reanudable."
 )
 
 
@@ -229,13 +233,12 @@ def create_estimation_stream(
     if preflight.cached is not None:
         cached = preflight.cached
         yield ServerSentEvent(event="meta", data=StreamMeta(cache_hit=True).model_dump())
-        yield ServerSentEvent(event="delta", raw_data=cached["estimation"])
         yield ServerSentEvent(
             event="done",
             data=StreamDone(
-                text=cached["estimation"],
+                result=cached["result"],
                 prompt_version=cached.get("prompt_version", DEFAULT_PROMPT_VERSION),
-            ).model_dump(),
+            ).model_dump(mode="json"),
         )
         return
 
@@ -245,10 +248,8 @@ def create_estimation_stream(
         preflight.iterator or (),
     )
     for event in events:
-        if isinstance(event, DeltaEvent):
-            yield ServerSentEvent(event="delta", raw_data=event.text)
-        elif isinstance(event, DoneEvent):
-            yield ServerSentEvent(event="done", data=event.result.model_dump())
+        if isinstance(event, DoneEvent):
+            yield ServerSentEvent(event="done", data=event.result.model_dump(mode="json"))
         elif isinstance(event, ErrorEvent):
             log.error(
                 "estimation_stream_error",

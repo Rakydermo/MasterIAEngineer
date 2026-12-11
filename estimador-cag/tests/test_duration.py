@@ -1,4 +1,4 @@
-"""Duration stays internal; the HTTP contract exposes only text and prompt version."""
+"""Duration stays internal; the HTTP contract exposes only result and prompt version."""
 
 import threading
 from types import SimpleNamespace
@@ -7,7 +7,7 @@ from app.config import get_settings
 from app.schemas.stream import DoneEvent
 from app.services import llm_service
 from app.services.cache import InMemoryCache, build_cache_key
-from tests.helpers import make_request
+from tests.helpers import VALID_RESULT, VALID_RESULT_JSON, make_request
 
 REQUEST = make_request()
 
@@ -25,7 +25,7 @@ class FakeRouter:
 def _response() -> SimpleNamespace:
     return SimpleNamespace(
         model="claude-haiku-4-5",
-        choices=[SimpleNamespace(message=SimpleNamespace(content="## Estimación"))],
+        choices=[SimpleNamespace(message=SimpleNamespace(content=VALID_RESULT_JSON))],
         usage=SimpleNamespace(prompt_tokens=3, completion_tokens=5, total_tokens=8),
     )
 
@@ -44,7 +44,7 @@ def test_generate_reports_duration_without_storing_it_in_the_cache(monkeypatch) 
         llm_service.MAX_TOKENS,
         llm_service.TEMPERATURE,
         get_settings().configured_models(),
-        "v1",
+        "v2",
     )
     entry = cache.get(key)
 
@@ -54,7 +54,7 @@ def test_generate_reports_duration_without_storing_it_in_the_cache(monkeypatch) 
     assert "duration_ms" not in entry
 
 
-def test_stream_done_carries_text_and_prompt_version(monkeypatch) -> None:
+def test_stream_done_carries_result_and_prompt_version(monkeypatch) -> None:
     class ChunkRouter:
         def completion(self, **kwargs):
             usage = SimpleNamespace(prompt_tokens=3, completion_tokens=5, total_tokens=8)
@@ -64,7 +64,7 @@ def test_stream_done_carries_text_and_prompt_version(monkeypatch) -> None:
                         model="claude-haiku-4-5",
                         choices=[
                             SimpleNamespace(
-                                delta=SimpleNamespace(content="## Estimación"),
+                                delta=SimpleNamespace(content=VALID_RESULT_JSON),
                                 finish_reason=None,
                             )
                         ],
@@ -88,8 +88,8 @@ def test_stream_done_carries_text_and_prompt_version(monkeypatch) -> None:
     )
     done = next(event for event in events if isinstance(event, DoneEvent))
 
-    assert done.result.text == "## Estimación"
-    assert done.result.prompt_version == "v1"
+    assert done.result.result.model_dump(mode="json") == VALID_RESULT
+    assert done.result.prompt_version == "v2"
 
 
 def test_duration_can_be_unavailable_without_failing(monkeypatch) -> None:
@@ -98,6 +98,6 @@ def test_duration_can_be_unavailable_without_failing(monkeypatch) -> None:
 
     result = llm_service.generate_estimation(REQUEST)
 
-    assert result["estimation"] == "## Estimación"
-    assert result["prompt_version"] == "v1"
+    assert result["result"] == VALID_RESULT
+    assert result["prompt_version"] == "v2"
     assert result["duration_ms"] is None

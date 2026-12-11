@@ -16,7 +16,7 @@ from frontend.presentation import (  # noqa: E402
     OUTPUT_FORMATS,
     PROJECT_TYPES,
 )
-from tests.helpers import DESCRIPTION  # noqa: E402
+from tests.helpers import DESCRIPTION, VALID_RESULT  # noqa: E402
 
 APP_PATH = str(Path(__file__).resolve().parents[1] / "frontend" / "app.py")
 
@@ -56,7 +56,7 @@ class FakeClient:
 
 
 def _body() -> dict:
-    return {"text": "## Estimación", "prompt_version": "v1"}
+    return {"result": VALID_RESULT, "prompt_version": "v2"}
 
 
 def _make_app(monkeypatch, *, base_url: str, body: dict | None = None, status_code: int = 200):
@@ -70,11 +70,11 @@ def _make_app(monkeypatch, *, base_url: str, body: dict | None = None, status_co
     return AppTest.from_file(APP_PATH, default_timeout=20).run(), calls
 
 
-def _fill_form(at, description: str = DESCRIPTION) -> None:
+def _fill_form(at, description: str = DESCRIPTION, output_label: str | None = None) -> None:
     at.text_area[0].set_value(description)
     at.selectbox[0].set_value(PROJECT_TYPES[1][1])
     at.selectbox[1].set_value(DETAIL_LEVELS[1][1])
-    at.selectbox[2].set_value(OUTPUT_FORMATS[0][1])
+    at.selectbox[2].set_value(output_label or OUTPUT_FORMATS[0][1])
 
 
 def test_form_sends_typed_payload_and_shows_version(monkeypatch) -> None:
@@ -96,7 +96,12 @@ def test_form_sends_typed_payload_and_shows_version(monkeypatch) -> None:
             },
         )
     ]
-    assert any(item.value == "## Estimación" for item in at.markdown)
+    assert len(at.dataframe) == 1
+    assert at.dataframe[0].value.to_dict("records") == [
+        {"Fase": "Design", "Semanas": 4, "Coste (EUR)": 4000, "Confianza (%)": 90},
+        {"Fase": "Build", "Semanas": 6, "Coste (EUR)": 8000, "Confianza (%)": 70},
+    ]
+    assert not any(item.value == VALID_RESULT["summary"] for item in at.markdown)
     assert any("Versión del prompt" in item.value for item in at.caption)
 
 
@@ -122,18 +127,57 @@ def test_validation_error_is_visible_without_estimation(monkeypatch) -> None:
     at.button[0].click().run()
 
     assert any("Descripción demasiado corta" in item.value for item in at.error)
-    assert not any(item.value == "## Estimación" for item in at.markdown)
+    assert not at.dataframe
+    assert not any(item.value == VALID_RESULT["summary"] for item in at.markdown)
     assert len(calls) == 1
 
 
 def test_response_without_version_shows_unavailable(monkeypatch) -> None:
-    at, _ = _make_app(monkeypatch, base_url="http://ui-4", body={"text": "## Estimación"})
+    at, _ = _make_app(monkeypatch, base_url="http://ui-4", body={"result": VALID_RESULT})
 
     _fill_form(at)
     at.button[0].click().run()
 
-    assert any(item.value == "## Estimación" for item in at.markdown)
+    assert len(at.dataframe) == 1
     assert any("no disponible" in item.value for item in at.caption)
+
+
+def test_narrative_shows_summary_without_table(monkeypatch) -> None:
+    at, calls = _make_app(monkeypatch, base_url="http://ui-6")
+
+    _fill_form(at, output_label=OUTPUT_FORMATS[2][1])
+    at.button[0].click().run()
+
+    assert calls[0][2]["output_format"] == "narrative"
+    assert any(item.value == VALID_RESULT["summary"] for item in at.markdown)
+    assert not at.dataframe
+
+
+def test_phases_table_without_phases_shows_summary_and_notice(monkeypatch) -> None:
+    result = {**VALID_RESULT, "phases": []}
+    at, _ = _make_app(
+        monkeypatch,
+        base_url="http://ui-7",
+        body={"result": result, "prompt_version": "v2"},
+    )
+
+    _fill_form(at)
+    at.button[0].click().run()
+
+    assert not at.dataframe
+    assert any(item.value == VALID_RESULT["summary"] for item in at.markdown)
+    assert any("no incluye fases" in item.value for item in at.caption)
+
+
+def test_response_without_result_warns_instead_of_showing_estimation(monkeypatch) -> None:
+    at, _ = _make_app(monkeypatch, base_url="http://ui-8", body={"prompt_version": "v2"})
+
+    _fill_form(at)
+    at.button[0].click().run()
+
+    assert any("sin estimación" in item.value for item in at.warning)
+    assert not at.dataframe
+    assert not any(item.value == VALID_RESULT["summary"] for item in at.markdown)
 
 
 def test_successive_submissions_are_independent(monkeypatch) -> None:

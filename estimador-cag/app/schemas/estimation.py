@@ -1,6 +1,8 @@
 from enum import StrEnum
 
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+
+RESULT_SCHEMA_VERSION = "v1"
 
 
 class ProjectType(StrEnum):
@@ -44,6 +46,89 @@ class EstimationRequest(BaseModel):
         return value
 
 
+class Phase(BaseModel):
+    """One phase of a structured estimation.
+
+    Ranges are enforced locally, not in the schema sent to the provider:
+    Anthropic rejects numeric constraints in the wire JSON Schema.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    name: str = Field(..., description="Short name of the project phase")
+    duration_weeks: int = Field(..., description="Estimated duration of the phase in weeks")
+    cost_eur: int = Field(..., description="Estimated cost of the phase in EUR")
+    confidence_pct: int = Field(..., description="Confidence in the phase estimate, 0 to 100")
+    assumptions: list[str] = Field(..., description="Assumptions behind the phase estimate")
+
+    @field_validator("duration_weeks")
+    @classmethod
+    def duration_in_range(cls, value: int) -> int:
+        if not 1 <= value <= 52:
+            raise ValueError("duration_weeks must be between 1 and 52")
+        return value
+
+    @field_validator("cost_eur")
+    @classmethod
+    def cost_is_non_negative(cls, value: int) -> int:
+        if value < 0:
+            raise ValueError("cost_eur must be non-negative")
+        return value
+
+    @field_validator("confidence_pct")
+    @classmethod
+    def confidence_in_range(cls, value: int) -> int:
+        if not 0 <= value <= 100:
+            raise ValueError("confidence_pct must be between 0 and 100")
+        return value
+
+
+class EstimationResult(BaseModel):
+    """Structured estimation returned by the service and consumed by the UI."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    summary: str = Field(..., description="Short narrative summary of the estimation")
+    total_duration_weeks: int = Field(..., description="Estimated total duration in weeks")
+    total_cost_eur: int = Field(..., description="Estimated total cost in EUR")
+    confidence_pct: int = Field(..., description="Overall confidence, 0 to 100")
+    phases: list[Phase] = Field(..., description="Breakdown of the project into phases")
+
+    @field_validator("total_duration_weeks")
+    @classmethod
+    def total_weeks_are_valid(cls, value: int) -> int:
+        if value < 1:
+            raise ValueError("total_duration_weeks must be at least 1")
+        return value
+
+    @field_validator("total_cost_eur")
+    @classmethod
+    def total_cost_is_non_negative(cls, value: int) -> int:
+        if value < 0:
+            raise ValueError("total_cost_eur must be non-negative")
+        return value
+
+    @field_validator("confidence_pct")
+    @classmethod
+    def confidence_in_range(cls, value: int) -> int:
+        if not 0 <= value <= 100:
+            raise ValueError("confidence_pct must be between 0 and 100")
+        return value
+
+    @model_validator(mode="after")
+    def totals_match_sum_of_phases(self) -> "EstimationResult":
+        weeks = sum(phase.duration_weeks for phase in self.phases)
+        if abs(weeks - self.total_duration_weeks) > 1:
+            raise ValueError("total_duration_weeks does not match the phases")
+        cost = sum(phase.cost_eur for phase in self.phases)
+        if self.total_cost_eur == 0:
+            if any(phase.cost_eur for phase in self.phases):
+                raise ValueError("total_cost_eur is zero but phases have costs")
+        elif abs(cost - self.total_cost_eur) / self.total_cost_eur > 0.05:
+            raise ValueError("total_cost_eur does not match the phases")
+        return self
+
+
 class TokenUsage(BaseModel):
     """Token consumption details from the LLM call."""
 
@@ -57,7 +142,7 @@ class TokenUsage(BaseModel):
 
 
 class EstimationResponse(BaseModel):
-    """Public HTTP response: generated text and the version of the prompt used."""
+    """Public HTTP response: validated result and the version of the prompt used."""
 
-    text: str = Field(..., description="Generated software estimation in markdown")
+    result: EstimationResult = Field(..., description="Validated structured estimation")
     prompt_version: str = Field(..., description="Version of the prompt template used")

@@ -11,12 +11,14 @@ from frontend.presentation import (
     OUTPUT_FORMATS,
     PROJECT_TYPES,
     error_text,
+    phase_rows,
     request_payload,
     result_caption,
-    text_from_response,
+    result_from_response,
+    summary_text,
     value_from_label,
 )
-from tests.helpers import make_payload
+from tests.helpers import VALID_RESULT, make_payload
 
 
 class FakeResponse:
@@ -60,7 +62,7 @@ def test_api_base_url_default_and_override(monkeypatch) -> None:
 
 
 def test_estimate_json_success_and_error(monkeypatch) -> None:
-    body = {"text": "## Estimación", "prompt_version": "v1"}
+    body = {"result": VALID_RESULT, "prompt_version": "v2"}
     calls: list[tuple] = []
     payload = make_payload()
     monkeypatch.setattr(
@@ -117,6 +119,38 @@ def test_result_caption_and_error_text() -> None:
     assert error_text("Fallo", None) == "Fallo (request_id: desconocido)"
 
 
-def test_text_from_response_tolerates_a_missing_version() -> None:
-    assert text_from_response({"text": "## Estimación"}) == ("## Estimación", None)
-    assert text_from_response({"text": "x", "prompt_version": "v1"}) == ("x", "v1")
+def test_result_from_response_tolerates_a_missing_version() -> None:
+    assert result_from_response({"result": VALID_RESULT}) == (VALID_RESULT, None)
+    assert result_from_response({"result": VALID_RESULT, "prompt_version": "v2"}) == (
+        VALID_RESULT,
+        "v2",
+    )
+    assert result_from_response({"text": "## Estimación"}) == (None, None)
+
+
+def test_phase_rows_use_only_returned_fields() -> None:
+    rows = phase_rows(VALID_RESULT)
+
+    assert rows == [
+        {
+            "Fase": "Design",
+            "Semanas": 4,
+            "Coste (EUR)": 4000,
+            "Confianza (%)": 90,
+        },
+        {
+            "Fase": "Build",
+            "Semanas": 6,
+            "Coste (EUR)": 8000,
+            "Confianza (%)": 70,
+        },
+    ]
+
+
+def test_phase_rows_are_empty_without_phases() -> None:
+    assert phase_rows({"summary": "sin fases"}) == []
+
+
+def test_summary_text_comes_from_the_result() -> None:
+    assert summary_text(VALID_RESULT) == VALID_RESULT["summary"]
+    assert summary_text({}) == ""

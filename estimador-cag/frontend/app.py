@@ -14,9 +14,11 @@ from frontend.presentation import (
     OUTPUT_FORMATS,
     PROJECT_TYPES,
     error_text,
+    phase_rows,
     request_payload,
     result_caption,
-    text_from_response,
+    result_from_response,
+    summary_text,
     value_from_label,
 )
 
@@ -69,11 +71,22 @@ def render() -> None:
         st.error(error_text(exc.detail, exc.request_id))
         return
 
-    text, prompt_version = text_from_response(body)
-    if not text:
+    result, prompt_version = result_from_response(body)
+    if not result:
         st.warning("El servicio devolvió una respuesta sin estimación.")
         return
-    st.markdown(text)
+
+    output_format = value_from_label(OUTPUT_FORMATS, output_label)
+    rows = phase_rows(result) if output_format == "phases_table" else []
+
+    if output_format == "phases_table" and not rows:
+        st.markdown(summary_text(result))
+        st.caption("El resultado no incluye fases que tabular.")
+    elif rows:
+        st.dataframe(rows, width="stretch")
+    else:
+        st.markdown(summary_text(result))
+
     st.caption(result_caption(prompt_version))
     if request_id:
         st.caption(f"request_id `{request_id}`")

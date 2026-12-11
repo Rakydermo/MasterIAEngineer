@@ -23,6 +23,13 @@ OUTPUT_FORMATS = (
     ("narrative", "Narrativa"),
 )
 
+PHASE_COLUMNS = {
+    "Fase": "name",
+    "Semanas": "duration_weeks",
+    "Coste (EUR)": "cost_eur",
+    "Confianza (%)": "confidence_pct",
+}
+
 
 def request_payload(
     description: str,
@@ -57,6 +64,22 @@ def error_text(detail: str, request_id: str | None) -> str:
     return detail + suffix
 
 
-def text_from_response(body: dict[str, Any]) -> tuple[str, str | None]:
-    """Read the public contract, tolerating an older response without version."""
-    return str(body.get("text", "")), body.get("prompt_version")
+def result_from_response(body: dict[str, Any]) -> tuple[dict[str, Any] | None, str | None]:
+    """Read the public contract: a validated object, never reconstructed text."""
+    result = body.get("result")
+    return (result if isinstance(result, dict) else None), body.get("prompt_version")
+
+
+def phase_rows(result: dict[str, Any]) -> list[dict[str, Any]]:
+    """Project only the phase fields the UI shows; compute no totals locally."""
+    rows: list[dict[str, Any]] = []
+    for phase in result.get("phases", []):
+        if not isinstance(phase, dict):
+            continue
+        rows.append({label: phase.get(key) for label, key in PHASE_COLUMNS.items()})
+    return rows
+
+
+def summary_text(result: dict[str, Any]) -> str:
+    """Return the summary authored by the model, or an empty string."""
+    return str(result.get("summary") or "")
