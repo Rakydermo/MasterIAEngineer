@@ -16,7 +16,7 @@ API FastAPI que convierte la transcripción de una reunión en una estimación d
 | Cache exacto | Opcional, en Redis o en memoria; clave SHA-256 de mensajes, parámetros y despliegues; fail-open |
 | Trazabilidad | `X-Request-ID` en toda respuesta, logs estructurados con huella del prompt, `finish_reason`, ruta de failover y latencias |
 | Errores | Taxonomía estable: 422, 500, 502, 503 (con `Retry-After`) y 504, sin filtrar mensajes del proveedor |
-| Interfaz web | `streamlit_app.py`: chat con `st.chat_input`, modos SSE y JSON, `HIT`/`MISS`, contexto CAG, panel lateral de la sesión con regeneración y tema oscuro/naranja |
+| Interfaz web | `streamlit_app.py`: chat con `st.chat_input`, modos SSE y JSON, `HIT`/`MISS`, contexto CAG y métricas de la última llamada |
 | Arnés de revisión | Skill `review-exercise` para revisar ejercicios semanales contra su enunciado |
 
 ## Puesta en marcha
@@ -59,8 +59,6 @@ uv run --group ui streamlit run streamlit_app.py
 ```
 
 `frontend/app.py` sigue siendo válido como entry point alternativo: ambos llaman a la misma función `render()`. La UI consume el servicio por HTTP: no importa `app/`, no comparte estado y el historial visible no se envía al modelo. Lee la URL base de `UI_API_BASE_URL` (por defecto `http://127.0.0.1:8000`). La entrada usa `st.chat_input`; el sidebar muestra el system prompt y los ejemplos del CAG en solo lectura, junto con modelo, tokens y tiempo de la última llamada.
-
-El panel lateral derecho, colapsado por defecto, lista las estimaciones completas de la sesión del navegador, no la caché global del servicio. «Regenerar» reenvía la transcripción original por los endpoints existentes y muestra el estado de caché real; si la entrada expiró, avisa de que se generó de nuevo. El aspecto oscuro/naranja se define en `.streamlit/config.toml`.
 
 ### Tests y calidad
 

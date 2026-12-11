@@ -248,10 +248,6 @@ La barra lateral permite elegir `SSE` (por defecto) o `JSON`. Con `SSE` el markd
 
 «Repetir idéntica» reenvía la última transcripción para provocar un hit; la barra lateral acumula peticiones, aciertos, tokens y coste de la sesión. El markdown se puede copiar y descargar como `estimacion.md`.
 
-El botón de la esquina superior derecha abre un panel a la derecha del chat, colapsado por defecto. El panel **no lista la caché del servidor**: muestra las estimaciones completas generadas en la sesión actual del navegador, con título derivado del encabezado H2, fecha local, tokens y coste de la generación original, e identificador corto local (nunca la clave interna de caché). Se actualiza solo con completar otra estimación, sin recargar ni sondear el servicio.
-
-Cada entrada tiene «Regenerar»: reenvía su transcripción original por el mismo endpoint SSE o JSON que esté en uso y añade la respuesta al chat como un turno nuevo. El badge de caché refleja el `cache_hit` real; si la entrada ya no está vigente, se avisa de que hubo una generación nueva. El tema oscuro con acento naranja se fija en `.streamlit/config.toml`, así que no depende del tema configurado en el navegador.
-
 ## Tests
 
 ```bash
