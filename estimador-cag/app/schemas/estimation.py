@@ -1,22 +1,46 @@
+from enum import StrEnum
+
 from pydantic import BaseModel, Field, field_validator
 
 
+class ProjectType(StrEnum):
+    MOBILE_APP = "mobile_app"
+    WEB_SAAS = "web_saas"
+    INTERNAL_TOOL = "internal_tool"
+    DATA_PIPELINE = "data_pipeline"
+
+
+class DetailLevel(StrEnum):
+    SUMMARY = "summary"
+    MEDIUM = "medium"
+    DETAILED = "detailed"
+
+
+class OutputFormat(StrEnum):
+    PHASES_TABLE = "phases_table"
+    LINE_ITEMS = "line_items"
+    NARRATIVE = "narrative"
+
+
 class EstimationRequest(BaseModel):
-    """Incoming request containing a meeting transcription to estimate."""
+    """Typed contract between the form client and the estimation service."""
 
-    transcription: str = Field(
+    description: str = Field(
         ...,
-        min_length=50,
-        max_length=50_000,
-        description="Meeting transcription text",
+        min_length=20,
+        max_length=2000,
+        description="Project description supplied by the user",
     )
+    project_type: ProjectType
+    detail_level: DetailLevel
+    output_format: OutputFormat
 
-    @field_validator("transcription")
+    @field_validator("description")
     @classmethod
-    def reject_blank_transcription(cls, value: str) -> str:
-        """Reject transcriptions made only of whitespace."""
+    def reject_blank_description(cls, value: str) -> str:
+        """Reject descriptions made only of whitespace."""
         if not value.strip():
-            raise ValueError("transcription must contain non-whitespace characters")
+            raise ValueError("description must contain non-whitespace characters")
         return value
 
 
@@ -33,20 +57,7 @@ class TokenUsage(BaseModel):
 
 
 class EstimationResponse(BaseModel):
-    """Response containing the generated estimation and metadata."""
+    """Public HTTP response: generated text and the version of the prompt used."""
 
-    estimation: str = Field(..., description="Generated software estimation in markdown")
-    model: str = Field(..., description="LLM model used")
-    provider: str = Field(..., description="LLM provider used")
-    usage: TokenUsage
-    cache_hit: bool = Field(
-        default=False,
-        description=(
-            "True when the estimation was served from the cache; usage reports zero "
-            "tokens and zero cost in that case"
-        ),
-    )
-    duration_ms: float | None = Field(
-        default=None,
-        description="Tiempo total medido por el servicio, en milisegundos",
-    )
+    text: str = Field(..., description="Generated software estimation in markdown")
+    prompt_version: str = Field(..., description="Version of the prompt template used")

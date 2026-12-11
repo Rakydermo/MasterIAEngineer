@@ -1,0 +1,126 @@
+"""Tests for the prompt compiler: rendering, strictness and versioning."""
+
+import hashlib
+import shutil
+
+import pytest
+from jinja2 import UndefinedError
+
+from app import prompts
+from app.prompts import loader
+from app.schemas.estimation import (
+    DetailLevel,
+    EstimationRequest,
+    OutputFormat,
+    ProjectType,
+)
+
+DESCRIPTION = "A web platform for managing warehouse inventory with alerts"
+
+
+def make_request(**overrides) -> EstimationRequest:
+    values = {
+        "description": DESCRIPTION,
+        "project_type": ProjectType.WEB_SAAS,
+        "detail_level": DetailLevel.MEDIUM,
+        "output_format": OutputFormat.PHASES_TABLE,
+    }
+    values.update(overrides)
+    return EstimationRequest(**values)
+
+
+def test_v1_golden_render() -> None:
+    system, user = loader.render_estimation_prompt(make_request())
+
+    assert user == (
+        "<project_description>\n" + DESCRIPTION + "\n</project_description>"
+    )
+    assert (
+        hashlib.sha256(system.encode("utf-8")).hexdigest()
+        == "50a8331988e693b5d337206d39e350976db736c526e6a4b1a7e11c0265474bc3"
+    )
+
+
+@pytest.mark.parametrize(
+    "output_format, fragment",
+    [
+        (
+            OutputFormat.PHASES_TABLE,
+            "Present the estimation as a table with one row per project phase",
+        ),
+        (
+            OutputFormat.LINE_ITEMS,
+            "Present the estimation as a list of individual line items",
+        ),
+        (
+            OutputFormat.NARRATIVE,
+            "Present the estimation as a narrative of short paragraphs",
+        ),
+    ],
+)
+def test_output_format_selects_one_branch(output_format, fragment) -> None:
+    system, _ = loader.render_estimation_prompt(
+        make_request(output_format=output_format)
+    )
+
+    assert fragment in system
+
+
+@pytest.mark.parametrize(
+    "detail_level, fragment",
+    [
+        (DetailLevel.SUMMARY, "Keep the answer brief"),
+        (DetailLevel.MEDIUM, "Give a moderate breakdown"),
+        (DetailLevel.DETAILED, "Give a thorough breakdown"),
+    ],
+)
+def test_detail_level_selects_one_branch(detail_level, fragment) -> None:
+    system, _ = loader.render_estimation_prompt(make_request(detail_level=detail_level))
+
+    assert fragment in system
+
+
+def test_examples_are_included_once() -> None:
+    system, _ = loader.render_estimation_prompt(make_request())
+
+    assert "<reference_estimations>" in system
+    assert system.count("--- EXAMPLE ") == 3
+    assert "ESTIMATION_EXAMPLES" not in system
+
+
+def test_missing_variable_fails_loudly(monkeypatch, tmp_path) -> None:
+    version_dir = tmp_path / "v1"
+    version_dir.mkdir()
+    (version_dir / "system.j2").write_text("{{ missing }}", encoding="utf-8")
+    (version_dir / "user.j2").write_text("{{ description }}", encoding="utf-8")
+    monkeypatch.setattr(loader, "PROMPTS_ROOT", tmp_path)
+
+    with pytest.raises(UndefinedError):
+        loader.render_estimation_prompt(make_request())
+
+
+def test_version_can_be_selected_without_changing_code(monkeypatch, tmp_path) -> None:
+    shutil.copytree(loader.PROMPTS_ROOT / "v1", tmp_path / "v1")
+    shutil.copytree(loader.PROMPTS_ROOT / "v1", tmp_path / "v2")
+    v2_system = tmp_path / "v2" / "system.j2"
+    v2_system.write_text(
+        v2_system.read_text(encoding="utf-8") + "\nV2 MARKER\n", encoding="utf-8"
+    )
+    monkeypatch.setattr(loader, "PROMPTS_ROOT", tmp_path)
+
+    system, _ = loader.render_estimation_prompt(make_request(), version="v2")
+
+    assert "V2 MARKER" in system
+
+
+def test_render_is_independent_of_the_working_directory(monkeypatch, tmp_path) -> None:
+    monkeypatch.chdir(tmp_path)
+
+    assert loader.render_estimation_prompt(make_request()) == (
+        loader.render_estimation_prompt(make_request())
+    )
+
+
+def test_prompts_package_is_importable() -> None:
+    assert prompts.__name__ == "app.prompts"
+    assert loader.DEFAULT_PROMPT_VERSION == "v1"

@@ -1,6 +1,6 @@
 # Estimador CAG
 
-API FastAPI que recibe la transcripción de una reunión y devuelve una estimación de software generada por un LLM. Usa arquitectura CAG (Cache-Augmented Generation): sin base de datos, sin retrieval y sin persistir transcripciones; el contexto son ejemplos estáticos incluidos en el prompt. Opcionalmente cachea las estimaciones ya generadas para servirlas ante una petición idéntica.
+API FastAPI que recibe una petición tipada con la descripción de un proyecto y devuelve una estimación de software generada por un LLM. El prompt es un artefacto de software: plantillas Jinja2 versionadas en `app/prompts/estimation/v1/`, renderizadas por un loader antes de llamar al proveedor. Usa arquitectura CAG (Cache-Augmented Generation): sin base de datos, sin retrieval y sin persistir descripciones; el contexto son ejemplos estáticos incluidos en la plantilla. Opcionalmente cachea las estimaciones ya generadas para servirlas ante una petición idéntica.
 
 La invocación al proveedor pasa por `litellm.Router` bajo un nombre lógico de modelo (`estimator`), con failover ordenado, tiempo acotado por intento y concurrencia limitada.
 
@@ -57,46 +57,44 @@ La documentación interactiva queda en `http://127.0.0.1:8000/docs`.
 | `APP_ENV` | no | `development` | `development`, `staging` o `production` |
 | `LOG_LEVEL` | no | `DEBUG` | `DEBUG`, `INFO`, `WARNING` o `ERROR` |
 
-`LLM_PROVIDER` ya no existe: el proveedor se deriva del prefijo del modelo. Un `.env` antiguo con `LLM_PROVIDER` y `LLM_MODEL` sin prefijo no arranca.
+`LLM_PROVIDER` ya no existe: el proveedor se deriva del prefijo del modelo.
 
-El servicio valida al arrancar el prefijo de cada modelo, la clave de cada proveedor configurado y que los timeouts, reintentos y concurrencia tengan valores válidos.
+## Prompts versionados
+
+`app/prompts/loader.py` expone `render_estimation_prompt(request, version="v1") -> (system, user)`. Cada versión es un directorio con `system.j2`, `user.j2` y `examples.j2`. El loader usa `StrictUndefined`, `trim_blocks=True` y `lstrip_blocks=True`: una variable ausente provoca un error explícito en lugar de renderizar una cadena vacía. `system.j2` contiene bloques condicionales según `output_format` y `detail_level`, e incluye los ejemplos con `{% include "examples.j2" %}`.
+
+Para añadir `v2`, copia el directorio `v1`, edita las plantillas y cambia la versión por defecto en una sola línea. La versión efectiva viaja en `prompt_version`, en la huella del log y en la clave de cache, así que dos versiones no pueden compartir una respuesta cacheada. Los `.j2` se empaquetan con el servicio y se resuelven desde el paquete, no desde el directorio de trabajo.
+
+Los tests de plantilla comprueban el compilador: rama elegida por enum, inclusión de ejemplos, fallo ante variable ausente y texto golden por versión. No comprueban que el modelo obedezca el formato ni que la estimación sea correcta.
 
 ## Cache exacto
 
-Con `CACHE_ENABLED=true` el servicio guarda cada estimación y la reutiliza cuando la petición es idéntica: misma transcripción (ignorando diferencias de espacios), mismo system prompt, mismo `max_tokens`, misma `temperature` y misma lista de despliegues. La clave es un hash de todo eso, así que cambiar los ejemplos CAG o el modelo invalida el cache automáticamente. El backend por defecto es Redis; con `CACHE_BACKEND=memory` el cache vive solo en el proceso, sin depender de Redis. `.env.example` trae el cache activado con Redis; para arrancar sin Redis pon `CACHE_ENABLED=false` o `CACHE_BACKEND=memory`.
+Con `CACHE_ENABLED=true` el servicio guarda cada estimación y la reutiliza cuando la petición es idéntica: misma descripción (ignorando diferencias de espacios), mismos parámetros tipados, mismo prompt renderizado, misma versión del prompt, mismo `max_tokens`, misma `temperature` y misma lista de despliegues. La clave es un hash de todo eso, así que cambiar las plantillas o el modelo invalida el cache automáticamente. El backend por defecto es Redis; con `CACHE_BACKEND=memory` el cache vive solo en el proceso, sin depender de Redis.
 
 - La llamada fija `temperature=0` para que un hit devuelva el mismo contenido que generaría un miss.
-- Un hit responde `cache_hit: true` con `usage` a cero y `cost_usd: 0.0`; `model` y `provider` son los que generaron la entrada.
 - Un hit no consume concurrencia: se resuelve antes del semáforo.
 - Si Redis falla o supera `CACHE_TIMEOUT_MS`, el servicio registra `cache_unavailable` y continúa como un miss. Con `CACHE_ENABLED=false` (por defecto) no se consulta Redis y el arranque no depende de él.
-
-Las entradas caducan por `CACHE_TTL_S`; el TTL acota memoria, no frescura, porque cualquier cambio que afecte a la respuesta cambia la clave. En Docker Compose, el servicio `redis` arranca con `maxmemory-policy allkeys-lru`.
-
-Las respuestas truncadas por `max_tokens` (`finish_reason` de longitud) no se almacenan. La versión del formato de cache se elevó a `2`, así que las entradas escritas por versiones anteriores se ignoran.
+- Las respuestas truncadas por `max_tokens` no se almacenan.
+- La versión del formato de cache se elevó a `3`; las entradas de contratos anteriores se ignoran.
 
 ## Logging y trazabilidad
 
-`APP_ENV=production` emite JSON; el resto de entornos usa consola legible. `LOG_LEVEL` fija el umbral. Todas las líneas llevan `request_id`, el mismo valor de la cabecera `X-Request-ID`, y `timestamp`, `level` y `event`.
+`APP_ENV=production` emite JSON; el resto de entornos usa consola legible. Todas las líneas llevan `request_id`, el mismo valor de la cabecera `X-Request-ID`.
 
-Eventos principales:
-
-| Evento | Campos Relevantes |
-| --- | --- |
+| Evento | Campos relevantes |
+|---|---|
 | `request_completed` | `method`, `path`, `status_code`, `duration_ms`, `request_id` |
 | `generating_estimation` / `generating_estimation_stream` | `model_alias`, `models`, `max_tokens`, `temperature`, `prompt` |
 | `llm_attempt_started` | `provider`, `model`, `deployment`, `retries`, `fallbacks` |
 | `llm_response_received` | `provider`, `model`, tokens, `cost_usd`, `finish_reason` |
-| `estimation_completed` | `outcome`, `cache_hit`, `duration_ms`, `cache_lookup_ms`, `provider_ms`, tokens, `cost_usd`, `finish_reason`, `complete`, `deployment`, `retries`, `fallback` |
+| `estimation_completed` | `outcome`, `cache_hit`, `duration_ms`, `prompt_version`, tokens, `cost_usd`, `finish_reason`, `complete`, `deployment`, `retries`, `fallback` |
 | `estimation_failed` | `error_type`, `error`, `provider`, `model`, `deployment`, latencias |
-| `estimation_completed` en hit | `cache_hit=true`, `cost_avoided_usd`, `cache_lookup_ms`, sin `provider_ms` |
 
-El campo `prompt` es una huella: roles, longitudes de mensaje, `sha256` del contenido normalizado y versión del system prompt. La transcripción y la estimación **no se escriben en el log**; los logs son datos, no almacenamiento de conversaciones. Los errores de cálculo de coste registran solo el tipo de excepción, porque el mensaje original puede incluir la respuesta literal.
-
-`fallback=true` indica que el despliegue principal falló y respondió otro; `retries` acumula los reintentos de la petición. Si no puede resolverse qué despliegue produjo un fallo, `provider`, `model` y `deployment` valen `unknown`.
+El campo `prompt` es una huella: roles, longitudes de mensaje, `sha256` del contenido normalizado y versión de la plantilla. La descripción y la estimación **no se escriben en el log**.
 
 ## Endpoints
 
-Toda respuesta incluye la cabecera `X-Request-ID`, un identificador generado por el servicio y presente en todas las líneas de log de esa petición. El identificador enviado por el cliente se ignora.
+Toda respuesta incluye la cabecera `X-Request-ID`, generada por el servicio. El identificador enviado por el cliente se ignora.
 
 ### `GET /health`
 
@@ -108,117 +106,56 @@ curl http://127.0.0.1:8000/health
 {"status": "healthy", "version": "0.1.0", "environment": "development"}
 ```
 
-### `GET /api/v1/context`
-
-Devuelve el system prompt activo y los ejemplos estáticos que alimentan el CAG, en solo lectura. No invoca al proveedor, no consume el límite de concurrencia y no consulta la caché.
-
-```bash
-curl http://127.0.0.1:8000/api/v1/context
-```
-
-```json
-{
-  "system_prompt": "You are a senior software consultant ...",
-  "examples": [
-    {"meeting_summary": "Reunión de ejemplo ...", "estimation": "## Estimación de ejemplo ..."}
-  ]
-}
-```
-
 ### `POST /api/v1/estimate`
 
 ```bash
 curl -X POST http://127.0.0.1:8000/api/v1/estimate \
   -H "Content-Type: application/json" \
-  -d '{"transcription": "Reunión: el cliente necesita una plataforma web de inventario con alertas de reposición y panel de métricas."}'
+  -d '{
+    "description": "Plataforma web para gestionar el inventario de almacenes con alertas de reposición",
+    "project_type": "web_saas",
+    "detail_level": "medium",
+    "output_format": "phases_table"
+  }'
 ```
 
-La transcripción debe tener entre 50 y 50.000 caracteres y contener al menos un carácter no blanco. La respuesta incluye `estimation` (markdown), `model` (modelo físico que respondió), `provider`, `cache_hit` (si se sirvió desde el cache), `duration_ms` (tiempo total en milisegundos, o `null`) y `usage` con los tokens de entrada, salida y total, más `cost_usd`, el coste estimado en USD de esa llamada (`null` si el modelo no está en la tabla de precios).
+`description` tiene entre 20 y 2000 caracteres y contenido no blanco. Los enums válidos son:
+
+- `project_type`: `mobile_app`, `web_saas`, `internal_tool`, `data_pipeline`
+- `detail_level`: `summary`, `medium`, `detailed`
+- `output_format`: `phases_table`, `line_items`, `narrative`
+
+La respuesta solo contiene `text` (markdown) y `prompt_version`:
 
 ```json
 {
-  "estimation": "## Plataforma de inventario\n\n| Tarea | Horas | Coste (EUR) |\n...",
-  "model": "claude-haiku-4-5-20251001",
-  "provider": "anthropic",
-  "usage": {
-    "input_tokens": 1754,
-    "output_tokens": 959,
-    "total_tokens": 2713,
-    "cost_usd": 0.006555
-  },
-  "cache_hit": false,
-  "duration_ms": 18.4
+  "text": "## Plataforma de inventario\n\n| Fase | Tareas | Horas | Coste (EUR) |\n...",
+  "prompt_version": "v1"
 }
 ```
 
-En un hit, `usage` llega a cero (`input_tokens`, `output_tokens`, `total_tokens` y `cost_usd: 0.0`) porque esa petición no consumió tokens.
+Un cuerpo inválido devuelve 422 sin invocar al proveedor.
 
 ### `POST /api/v1/estimate/stream`
 
-Entrega la misma estimación de forma progresiva con `Content-Type: text/event-stream`. El cuerpo es el mismo JSON que en `/api/v1/estimate`. Los eventos, en orden, son:
+Entrega la misma estimación de forma progresiva con `Content-Type: text/event-stream`. El cuerpo es idéntico al de `/api/v1/estimate`.
 
 | Evento | `data` | Cuándo |
 |---|---|---|
 | `meta` | `{"cache_hit": false}` (o `true`) | Siempre, antes de cualquier texto |
 | `delta` | fragmento de markdown en texto plano | A medida que el proveedor genera tokens |
-| `done` | `model`, `provider`, `usage`, `cache_hit`, `duration_ms` | Al terminar correctamente |
+| `done` | `{"text": "...", "prompt_version": "v1"}` | Al terminar correctamente |
 | `error` | `code`, `detail`, `request_id` | Solo si el proveedor falla después del primer `delta` |
 
-`EventSource` no es válido aquí: solo hace GET y no puede enviar la transcripción en el cuerpo. Usa `fetch` con `ReadableStream`:
-
-```javascript
-const response = await fetch('/api/v1/estimate/stream', {
-  method: 'POST',
-  headers: { 'Content-Type': 'application/json' },
-  body: JSON.stringify({ transcription }),
-});
-if (!response.ok) {
-  const problem = await response.json();
-  throw new Error(problem.detail);
-}
-
-const reader = response.body.getReader();
-const decoder = new TextDecoder();
-let buffer = '';
-let estimation = '';
-
-while (true) {
-  const { value, done } = await reader.read();
-  if (done) break;
-  buffer += decoder.decode(value, { stream: true });
-
-  let boundary;
-  while ((boundary = buffer.indexOf('\n\n')) !== -1) {
-    const frame = buffer.slice(0, boundary);
-    buffer = buffer.slice(boundary + 2);
-
-    let event = 'message';
-    const lines = [];
-    for (const line of frame.split('\n')) {
-      if (line.startsWith('event: ')) event = line.slice(7);
-      else if (line.startsWith('data: ')) lines.push(line.slice(6));
-    }
-    const payload = lines.join('\n');
-
-    if (event === 'meta' || event === 'done' || event === 'error') {
-      const data = JSON.parse(payload);
-      if (event === 'error') throw new Error(data.detail);
-    } else if (event === 'delta') {
-      estimation += payload;
-    }
-  }
-}
-```
-
-Antes del primer evento, los fallos siguen siendo HTTP normales (422, 503 con `Retry-After`, 504, 502 o 500). Después, el status ya no puede cambiar y el fallo llega como evento `error`; el texto parcial no se cachea. No se emiten los campos SSE `id` ni `retry`: el servicio es stateless y no puede reanudar un stream.
+`EventSource` no es válido aquí: solo hace GET y no puede enviar el cuerpo. Usa `fetch` con `ReadableStream` y parsea los campos `event:` y `data:` de cada frame. No se emiten `id` ni `retry`. Antes del primer evento los fallos son HTTP normales (422, 503 con `Retry-After`, 504, 502 o 500); después llegan como evento `error` y el texto parcial no se cachea.
 
 ### Errores
 
-El campo `detail` es un mensaje fijo: nunca incluye el texto original del proveedor, secretos ni fragmentos de la petición. El detalle completo queda en el log, junto con `X-Request-ID`, proveedor y modelo.
+El campo `detail` es un mensaje fijo: nunca incluye el texto original del proveedor, secretos ni fragmentos de la petición.
 
 | Código | Causa | `Retry-After` |
 |---|---|---|
-| `422` | Cuerpo inválido o transcripción fuera de rango | no |
+| `422` | Cuerpo inválido o `description` fuera de rango | no |
 | `500` | Credenciales o configuración rechazadas, o fallo no clasificado | no |
 | `502` | El proveedor falla o no se puede conectar | no |
 | `503` | El proveedor limita la tasa o se agota la concurrencia local | sí, `5` |
@@ -226,7 +163,7 @@ El campo `detail` es un mensaje fijo: nunca incluye el texto original del provee
 
 ## Interfaz Streamlit
 
-`streamlit_app.py` es el entry point de la interfaz; `frontend/app.py` sigue siendo válido y ambos llaman a la misma función `render()`. La UI consume el servicio por HTTP: no importa `app/`, no comparte estado y no envía el historial visible al modelo, porque el servicio es CAG y solo acepta `transcription`.
+`streamlit_app.py` es el entry point; `frontend/app.py` sigue siendo válido y ambos llaman a la misma función `render()`. La UI consume el servicio por HTTP: no importa `app/`, no comparte estado y no envía historial al modelo.
 
 ```bash
 uv sync --group ui
@@ -236,17 +173,7 @@ uv run uvicorn app.main:app --reload
 uv run --group ui streamlit run streamlit_app.py
 ```
 
-La URL base se lee de `UI_API_BASE_URL` (por defecto `http://127.0.0.1:8000`) y el timeout de lectura de `UI_TIMEOUT_S` (por defecto `300`, holgado para un stream completo).
-
-La transcripción se introduce con `st.chat_input` y el historial conserva los turnos `user` y `assistant`. La barra lateral muestra, en solo lectura, el system prompt y los ejemplos obtenidos de `GET /api/v1/context`, y las métricas de la última llamada (modelo, tokens de entrada/salida y tiempo). Si el contexto no está disponible, la interfaz lo indica sin bloquear los envíos.
-
-La barra lateral permite elegir `SSE` (por defecto) o `JSON`. Con `SSE` el markdown aparece fragmento a fragmento; en un acierto de caché llega de una vez, sin simular escritura progresiva. Bajo cada estimación se muestran:
-
-- `HIT` o `MISS` según `cache_hit`, nunca la clave interna de caché.
-- Proveedor, modelo, tokens de entrada y salida, `cost_usd` (o «no disponible» si es nulo) y `request_id`.
-- En un hit, `usage` a cero. Un error durante el stream deja el texto parcial marcado como incompleto y no lo añade al historial.
-
-«Repetir idéntica» reenvía la última transcripción para provocar un hit; la barra lateral acumula peticiones, aciertos, tokens y coste de la sesión. El markdown se puede copiar y descargar como `estimacion.md`.
+La URL base se lee de `UI_API_BASE_URL` y el timeout de `UI_TIMEOUT_S`. El formulario pide la descripción y tres selectores; el envío produce una única petición JSON. La respuesta muestra el markdown y la versión del prompt. Los campos son: descripción entre 20 y 2000 caracteres, tipo de proyecto, nivel de detalle y formato de salida. Cada envío es independiente: no hay historial, panel de contexto, métricas ni repetición.
 
 ## Tests
 
@@ -256,20 +183,20 @@ uv run --group dev --group ui pytest
 uv run ruff check .
 ```
 
-Los tests de la interfaz usan `AppTest` y necesitan el grupo `ui`. El resto no llama a ningún proveedor real ni necesita Redis: mockean el Router con `mock_response` para verificar el failover por `order` y usan un cache en memoria. Cubren `/health`, el contrato de estimación, la validación 422, el mapeo de errores, el semáforo, la resolución de proveedor, los logs, `X-Request-ID` y el cache exacto (hit, miss, expiración, clave y fail-open).
+Los tests no llaman a proveedores reales ni necesitan Redis: mockean el Router y usan un cache en memoria. Cubren el renderizado de plantillas, el contrato tipado, la validación 422, el mapeo de errores, el semáforo, el streaming, los logs, `X-Request-ID`, el cache exacto y el formulario con `AppTest`.
 
 ## Estructura
 
 ```
 estimador-cag/
 ├── app/
-│   ├── main.py          # FastAPI, CORS, middleware de request id, logging y /health
+│   ├── main.py          # FastAPI, CORS, middleware de request id y /health
 │   ├── middleware.py    # X-Request-ID por petición
 │   ├── config.py        # Settings (.env)
 │   ├── routers/         # /api/v1/estimate, /estimate/stream y errores HTTP
-│   ├── services/        # Router de LiteLLM, semáforo, cache exacto y normalización
+│   ├── services/        # Router de LiteLLM, semáforo y cache exacto
 │   ├── schemas/         # modelos Pydantic
-│   └── context/         # ejemplos few-shot (CAG)
+│   └── prompts/         # loader.py y plantillas .j2 por versión
 ├── streamlit_app.py     # entry point de la interfaz Streamlit
 ├── frontend/            # interfaz Streamlit (grupo `ui`)
 ├── docs/                # openapi.json exportado

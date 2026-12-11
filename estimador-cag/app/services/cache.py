@@ -23,9 +23,8 @@ from app.config import Settings, get_settings
 log = structlog.get_logger()
 
 CACHE_KEY_PREFIX = "estimation:v1"
-# Bumped so entries written before finish_reason was enforced cannot be served.
-CACHE_PAYLOAD_VERSION = 2
-SYSTEM_PROMPT_VERSION = 1
+# Bumped when the response contract and the prompt-version key were introduced.
+CACHE_PAYLOAD_VERSION = 3
 
 _WHITESPACE = re.compile(r"\s+")
 
@@ -44,8 +43,8 @@ class Cache(Protocol):
         """Store ``value`` under ``key`` until it expires."""
 
 
-def normalize_transcription(text: str) -> str:
-    """Collapse whitespace so equivalent transcriptions share a cache key."""
+def normalize_description(text: str) -> str:
+    """Collapse whitespace so equivalent descriptions share a cache key."""
     return _WHITESPACE.sub(" ", text).strip()
 
 
@@ -54,6 +53,7 @@ def canonical_request(
     max_tokens: int,
     temperature: float,
     deployments: list[str],
+    prompt_version: str,
 ) -> dict[str, Any]:
     """Return the canonical payload shared by the cache key and the log."""
     return {
@@ -62,6 +62,7 @@ def canonical_request(
         "max_tokens": max_tokens,
         "temperature": temperature,
         "deployments": deployments,
+        "prompt_version": prompt_version,
     }
 
 
@@ -70,14 +71,16 @@ def build_cache_key(
     max_tokens: int,
     temperature: float,
     deployments: list[str],
+    prompt_version: str,
 ) -> str:
     """Derive a deterministic key from everything that shapes the response.
 
-    The key covers the exact payload sent to the provider plus the ordered
-    deployment list, which the router may swap behind the logical alias.
+    The key covers the exact payload sent to the provider, the ordered
+    deployment list and the prompt version, so two versions cannot collide
+    even when they render the same text.
     """
     raw = json.dumps(
-        canonical_request(messages, max_tokens, temperature, deployments),
+        canonical_request(messages, max_tokens, temperature, deployments, prompt_version),
         sort_keys=True,
         ensure_ascii=False,
     )
@@ -85,11 +88,13 @@ def build_cache_key(
     return f"{CACHE_KEY_PREFIX}:{digest}"
 
 
-def prompt_fingerprint(messages: list[dict[str, str]]) -> dict[str, Any]:
+def prompt_fingerprint(
+    messages: list[dict[str, str]], prompt_version: str
+) -> dict[str, Any]:
     """Describe a prompt without persisting its literal content in logs."""
     raw = json.dumps(messages, sort_keys=True, ensure_ascii=False)
     return {
-        "prompt_version": SYSTEM_PROMPT_VERSION,
+        "prompt_version": prompt_version,
         "message_roles": [message["role"] for message in messages],
         "message_lengths": [len(message["content"]) for message in messages],
         "prompt_sha256": hashlib.sha256(raw.encode("utf-8")).hexdigest(),

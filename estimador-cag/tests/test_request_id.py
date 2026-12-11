@@ -6,12 +6,14 @@ from structlog.testing import capture_logs
 from app.config import Settings
 from app.main import app
 from app.services import llm_service
+from tests.helpers import make_payload
 
 FAKE_RESULT = {
     "estimation": "## Estimación de prueba",
     "model": "test-model",
     "provider": "anthropic",
     "usage": {"input_tokens": 10, "output_tokens": 20, "total_tokens": 30},
+    "prompt_version": "v1",
 }
 
 
@@ -19,7 +21,7 @@ def test_every_response_carries_a_request_id() -> None:
     with TestClient(app) as client:
         healthy = client.get("/health")
         not_found = client.get("/does-not-exist")
-        invalid = client.post("/api/v1/estimate", json={"transcription": "short"})
+        invalid = client.post("/api/v1/estimate", json=make_payload(description="short"))
 
     assert healthy.status_code == 200
     assert healthy.headers["x-request-id"]
@@ -48,7 +50,7 @@ def test_client_supplied_id_is_ignored() -> None:
 
 
 def test_log_request_id_matches_the_response(monkeypatch) -> None:
-    def _fake(transcription: str) -> dict:
+    def _fake(request) -> dict:
         structlog.get_logger().info("fake_estimation_completed")
         return FAKE_RESULT
 
@@ -59,7 +61,7 @@ def test_log_request_id_matches_the_response(monkeypatch) -> None:
             processors=(structlog.contextvars.merge_contextvars,)
         ) as logs:
             response = client.post(
-                "/api/v1/estimate", json={"transcription": "x" * 60}
+                "/api/v1/estimate", json=make_payload()
             )
 
     request_id = response.headers["x-request-id"]
@@ -72,7 +74,7 @@ def test_request_completed_logs_status_duration_and_request_id() -> None:
             processors=(structlog.contextvars.merge_contextvars,)
         ) as logs:
             ok = client.get("/health")
-            invalid = client.post("/api/v1/estimate", json={"transcription": "short"})
+            invalid = client.post("/api/v1/estimate", json=make_payload(description="short"))
             missing = client.get("/does-not-exist")
 
     events = [event for event in logs if event["event"] == "request_completed"]
@@ -108,7 +110,7 @@ def test_endpoint_error_log_identifies_the_real_failed_deployment(monkeypatch) -
             processors=(structlog.contextvars.merge_contextvars,)
         ) as logs:
             response = client.post(
-                "/api/v1/estimate", json={"transcription": "x" * 60}
+                "/api/v1/estimate", json=make_payload()
             )
 
     assert response.status_code == 502

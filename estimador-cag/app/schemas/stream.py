@@ -5,8 +5,6 @@ from typing import Literal
 
 from pydantic import BaseModel
 
-from app.schemas.estimation import TokenUsage
-
 ErrorCode = Literal["timeout", "rate_limit", "upstream", "capacity", "config"]
 
 ERROR_CODES: tuple[ErrorCode, ...] = (
@@ -37,11 +35,8 @@ class StreamMeta(BaseModel):
 class StreamDone(BaseModel):
     """Terminal event carrying the same contract as the JSON endpoint."""
 
-    model: str
-    provider: str
-    usage: TokenUsage
-    cache_hit: bool = False
-    duration_ms: float | None = None
+    text: str
+    prompt_version: str
 
 
 class StreamError(BaseModel):

@@ -12,7 +12,7 @@
           "estimations"
         ],
         "summary": "Create Estimation",
-        "description": "Receive a meeting transcription and return a software project estimation.",
+        "description": "Receive a typed estimation request and return text plus its prompt version.",
         "operationId": "create_estimation_api_v1_estimate_post",
         "requestBody": {
           "content": {
@@ -54,7 +54,7 @@
           "estimations"
         ],
         "summary": "Create Estimation Stream",
-        "description": "Estimación progresiva con Server-Sent Events. Eventos, en orden: `meta` con `cache_hit`; `delta` con fragmentos de markdown en texto crudo; `done` con model, provider, usage y cache_hit; o `error` con code, detail y request_id si el proveedor falla despues del primer fragmento. El cliente debe usar fetch con ReadableStream: EventSource no permite POST. No se emiten los campos SSE id ni retry porque el stream no es reanudable.",
+        "description": "Estimación progresiva con Server-Sent Events. Eventos, en orden: `meta` con `cache_hit`; `delta` con fragmentos de markdown en texto crudo; `done` con text y prompt_version; o `error` con code, detail y request_id si el proveedor falla despues del primer fragmento. El cliente debe usar fetch con ReadableStream: EventSource no permite POST. No se emiten los campos SSE id ni retry porque el stream no es reanudable.",
         "operationId": "create_estimation_stream_api_v1_estimate_stream_post",
         "requestBody": {
           "content": {
@@ -129,59 +129,64 @@
   },
   "components": {
     "schemas": {
+      "DetailLevel": {
+        "type": "string",
+        "enum": [
+          "summary",
+          "medium",
+          "detailed"
+        ],
+        "title": "DetailLevel"
+      },
       "EstimationRequest": {
         "properties": {
-          "transcription": {
+          "description": {
             "type": "string",
-            "maxLength": 50000,
-            "minLength": 50,
-            "title": "Transcription",
-            "description": "Meeting transcription text"
+            "maxLength": 2000,
+            "minLength": 20,
+            "title": "Description",
+            "description": "Project description supplied by the user"
+          },
+          "project_type": {
+            "$ref": "#/components/schemas/ProjectType"
+          },
+          "detail_level": {
+            "$ref": "#/components/schemas/DetailLevel"
+          },
+          "output_format": {
+            "$ref": "#/components/schemas/OutputFormat"
           }
         },
         "type": "object",
         "required": [
-          "transcription"
+          "description",
+          "project_type",
+          "detail_level",
+          "output_format"
         ],
         "title": "EstimationRequest",
-        "description": "Incoming request containing a meeting transcription to estimate."
+        "description": "Typed contract between the form client and the estimation service."
       },
       "EstimationResponse": {
         "properties": {
-          "estimation": {
+          "text": {
             "type": "string",
-            "title": "Estimation",
+            "title": "Text",
             "description": "Generated software estimation in markdown"
           },
-          "model": {
+          "prompt_version": {
             "type": "string",
-            "title": "Model",
-            "description": "LLM model used"
-          },
-          "provider": {
-            "type": "string",
-            "title": "Provider",
-            "description": "LLM provider used"
-          },
-          "usage": {
-            "$ref": "#/components/schemas/TokenUsage"
-          },
-          "cache_hit": {
-            "type": "boolean",
-            "title": "Cache Hit",
-            "description": "True when the estimation was served from the cache; usage reports zero tokens and zero cost in that case",
-            "default": false
+            "title": "Prompt Version",
+            "description": "Version of the prompt template used"
           }
         },
         "type": "object",
         "required": [
-          "estimation",
-          "model",
-          "provider",
-          "usage"
+          "text",
+          "prompt_version"
         ],
         "title": "EstimationResponse",
-        "description": "Response containing the generated estimation and metadata."
+        "description": "Public HTTP response: generated text and the version of the prompt used."
       },
       "HTTPValidationError": {
         "properties": {
@@ -196,41 +201,24 @@
         "type": "object",
         "title": "HTTPValidationError"
       },
-      "TokenUsage": {
-        "properties": {
-          "input_tokens": {
-            "type": "integer",
-            "title": "Input Tokens"
-          },
-          "output_tokens": {
-            "type": "integer",
-            "title": "Output Tokens"
-          },
-          "total_tokens": {
-            "type": "integer",
-            "title": "Total Tokens"
-          },
-          "cost_usd": {
-            "anyOf": [
-              {
-                "type": "number"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Cost Usd",
-            "description": "Estimated cost in USD; null when the pricing table does not know the model"
-          }
-        },
-        "type": "object",
-        "required": [
-          "input_tokens",
-          "output_tokens",
-          "total_tokens"
+      "OutputFormat": {
+        "type": "string",
+        "enum": [
+          "phases_table",
+          "line_items",
+          "narrative"
         ],
-        "title": "TokenUsage",
-        "description": "Token consumption details from the LLM call."
+        "title": "OutputFormat"
+      },
+      "ProjectType": {
+        "type": "string",
+        "enum": [
+          "mobile_app",
+          "web_saas",
+          "internal_tool",
+          "data_pipeline"
+        ],
+        "title": "ProjectType"
       },
       "ValidationError": {
         "properties": {

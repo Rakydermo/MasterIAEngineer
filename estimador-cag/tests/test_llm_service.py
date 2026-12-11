@@ -9,7 +9,7 @@ from structlog.testing import capture_logs
 
 from app.config import Settings, get_settings
 from app.services import llm_service
-from app.services.cache import InMemoryCache, build_cache_key, normalize_transcription
+from app.services.cache import InMemoryCache, build_cache_key
 from app.services.llm_service import (
     LLMCapacityError,
     LLMConfigError,
@@ -18,8 +18,9 @@ from app.services.llm_service import (
     LLMUpstreamError,
     reset_llm_state,
 )
+from tests.helpers import DESCRIPTION, make_request
 
-TRANSCRIPTION = "x" * 60
+REQUEST = make_request()
 
 
 class FakeRouter:
@@ -114,7 +115,7 @@ def test_router_falls_back_to_the_secondary_deployment(monkeypatch) -> None:
     )
     monkeypatch.setattr(llm_service, "_get_router", lambda: router)
 
-    result = llm_service.generate_estimation(TRANSCRIPTION)
+    result = llm_service.generate_estimation(REQUEST)
 
     assert result["estimation"] == "hello from secondary"
     assert result["model"] == "gpt-4o-mini"
@@ -131,14 +132,14 @@ def test_generate_estimation_uses_the_logical_model(monkeypatch) -> None:
     fake = FakeRouter(response=make_response())
     monkeypatch.setattr(llm_service, "_get_router", lambda: fake)
 
-    result = llm_service.generate_estimation(TRANSCRIPTION)
+    result = llm_service.generate_estimation(REQUEST)
 
     assert len(fake.calls) == 1
     assert fake.calls[0]["model"] == "estimator"
     messages = fake.calls[0]["messages"]
     assert messages[0]["role"] == "system"
     assert "senior software consultant" in messages[0]["content"]
-    assert messages[1] == {"role": "user", "content": TRANSCRIPTION}
+    assert messages[1] == llm_service._messages_for(REQUEST)[1]
     assert result["estimation"] == "## Estimación"
 
 
@@ -150,7 +151,7 @@ def test_primary_response_resolves_its_provider(monkeypatch) -> None:
         llm_service.litellm, "completion_cost", lambda completion_response: 0.00011000000000000001
     )
 
-    result = llm_service.generate_estimation(TRANSCRIPTION)
+    result = llm_service.generate_estimation(REQUEST)
 
     assert result["model"] == "claude-haiku-4-5"
     assert result["provider"] == "anthropic"
@@ -170,7 +171,7 @@ def test_unknown_cost_is_exposed_as_null(monkeypatch) -> None:
         llm_service.litellm, "completion_cost", lambda completion_response: None
     )
 
-    result = llm_service.generate_estimation(TRANSCRIPTION)
+    result = llm_service.generate_estimation(REQUEST)
 
     assert result["usage"]["cost_usd"] is None
 
@@ -183,7 +184,7 @@ def test_secondary_response_resolves_its_provider(monkeypatch) -> None:
         lambda: FakeRouter(response=make_response(model="gpt-4o-mini")),
     )
 
-    result = llm_service.generate_estimation(TRANSCRIPTION)
+    result = llm_service.generate_estimation(REQUEST)
 
     assert result["model"] == "gpt-4o-mini"
     assert result["provider"] == "openai"
@@ -197,7 +198,7 @@ def test_dated_snapshot_resolves_its_provider(monkeypatch) -> None:
         lambda: FakeRouter(response=make_response(model="gpt-4o-mini-2024-07-18")),
     )
 
-    result = llm_service.generate_estimation(TRANSCRIPTION)
+    result = llm_service.generate_estimation(REQUEST)
 
     assert result["model"] == "gpt-4o-mini-2024-07-18"
     assert result["provider"] == "openai"
@@ -213,7 +214,7 @@ def test_unknown_model_falls_back_to_the_primary_provider(monkeypatch) -> None:
     with capture_logs(
         processors=(structlog.contextvars.merge_contextvars,)
     ) as logs:
-        result = llm_service.generate_estimation(TRANSCRIPTION)
+        result = llm_service.generate_estimation(REQUEST)
 
     assert result["provider"] == "anthropic"
     assert any(event["event"] == "llm_provider_unresolved" for event in logs)
@@ -232,7 +233,7 @@ def test_success_log_carries_consumption_and_cost(monkeypatch) -> None:
     with capture_logs(
         processors=(structlog.contextvars.merge_contextvars,)
     ) as logs:
-        llm_service.generate_estimation(TRANSCRIPTION)
+        llm_service.generate_estimation(REQUEST)
 
     completed = next(event for event in logs if event["event"] == "estimation_completed")
     for key in (
@@ -246,6 +247,7 @@ def test_success_log_carries_consumption_and_cost(monkeypatch) -> None:
     ):
         assert key in completed, key
     assert completed["outcome"] == "success"
+    assert completed["prompt_version"] == "v1"
     assert completed["cost_usd"] == pytest.approx(0.00042)
 
 
@@ -260,7 +262,7 @@ def test_unknown_cost_does_not_fail_the_request(monkeypatch) -> None:
     with capture_logs(
         processors=(structlog.contextvars.merge_contextvars,)
     ) as logs:
-        result = llm_service.generate_estimation(TRANSCRIPTION)
+        result = llm_service.generate_estimation(REQUEST)
 
     assert result["estimation"] == "## Estimación"
     completed = next(event for event in logs if event["event"] == "estimation_completed")
@@ -275,7 +277,7 @@ def test_capacity_exhaustion_rejects_without_calling_the_provider(monkeypatch) -
     monkeypatch.setattr(llm_service, "_get_router", lambda: fake)
 
     with pytest.raises(LLMCapacityError):
-        llm_service.generate_estimation(TRANSCRIPTION)
+        llm_service.generate_estimation(REQUEST)
 
     assert fake.calls == []
 
@@ -290,7 +292,7 @@ def test_hole_is_released_after_a_failure(monkeypatch) -> None:
     )
 
     with pytest.raises(LLMTimeoutError):
-        llm_service.generate_estimation(TRANSCRIPTION)
+        llm_service.generate_estimation(REQUEST)
 
     assert semaphore.acquire(blocking=False) is True
     semaphore.release()
@@ -307,7 +309,7 @@ def test_failure_is_logged_with_full_detail(monkeypatch) -> None:
         processors=(structlog.contextvars.merge_contextvars,)
     ) as logs:
         with pytest.raises(LLMUpstreamError):
-            llm_service.generate_estimation(TRANSCRIPTION)
+            llm_service.generate_estimation(REQUEST)
 
     failed = next(event for event in logs if event["event"] == "estimation_failed")
     assert "SECRET-MARKER" in failed["error"]
@@ -347,7 +349,7 @@ def test_timeout_is_translated_before_upstream(monkeypatch) -> None:
     )
 
     with pytest.raises(LLMTimeoutError):
-        llm_service.generate_estimation(TRANSCRIPTION)
+        llm_service.generate_estimation(REQUEST)
 
 
 class BrokenCache:
@@ -370,7 +372,7 @@ def test_provider_call_pins_temperature(monkeypatch) -> None:
     fake = FakeRouter(response=make_response())
     monkeypatch.setattr(llm_service, "_get_router", lambda: fake)
 
-    llm_service.generate_estimation(TRANSCRIPTION)
+    llm_service.generate_estimation(REQUEST)
 
     assert fake.calls[0]["max_tokens"] == 4000
     assert fake.calls[0]["temperature"] == 0.0
@@ -384,8 +386,8 @@ def test_second_identical_request_is_served_from_cache(monkeypatch) -> None:
     monkeypatch.setattr(llm_service, "_get_router", lambda: fake)
     _enable_cache(monkeypatch)
 
-    first = llm_service.generate_estimation(TRANSCRIPTION)
-    second = llm_service.generate_estimation(TRANSCRIPTION)
+    first = llm_service.generate_estimation(REQUEST)
+    second = llm_service.generate_estimation(REQUEST)
 
     assert first["cache_hit"] is False
     assert second["cache_hit"] is True
@@ -406,8 +408,12 @@ def test_whitespace_only_differences_are_a_hit(monkeypatch) -> None:
     monkeypatch.setattr(llm_service, "_get_router", lambda: fake)
     _enable_cache(monkeypatch)
 
-    llm_service.generate_estimation(" Reunión   de   equipo sobre   la app ")
-    second = llm_service.generate_estimation("Reunión de equipo sobre la app")
+    llm_service.generate_estimation(
+        make_request(description=" Reunión   de   equipo sobre   la app ")
+    )
+    second = llm_service.generate_estimation(
+        make_request(description="Reunión de equipo sobre la app")
+    )
 
     assert second["cache_hit"] is True
     assert len(fake.calls) == 1
@@ -418,8 +424,12 @@ def test_different_transcriptions_are_a_miss(monkeypatch) -> None:
     monkeypatch.setattr(llm_service, "_get_router", lambda: fake)
     _enable_cache(monkeypatch)
 
-    first = llm_service.generate_estimation("proyecto de inventario " + TRANSCRIPTION)
-    second = llm_service.generate_estimation("proyecto inmobiliario " + TRANSCRIPTION)
+    first = llm_service.generate_estimation(
+        make_request(description="proyecto de inventario " + DESCRIPTION)
+    )
+    second = llm_service.generate_estimation(
+        make_request(description="proyecto inmobiliario " + DESCRIPTION)
+    )
 
     assert first["cache_hit"] is False
     assert second["cache_hit"] is False
@@ -430,13 +440,13 @@ def test_cache_hit_does_not_consume_provider_capacity(monkeypatch) -> None:
     fake = FakeRouter(response=make_response())
     monkeypatch.setattr(llm_service, "_get_router", lambda: fake)
     _enable_cache(monkeypatch)
-    llm_service.generate_estimation(TRANSCRIPTION)
+    llm_service.generate_estimation(REQUEST)
 
     semaphore = threading.BoundedSemaphore(1)
     semaphore.acquire()
     monkeypatch.setattr(llm_service, "_get_semaphore", lambda: semaphore)
     try:
-        result = llm_service.generate_estimation(TRANSCRIPTION)
+        result = llm_service.generate_estimation(REQUEST)
     finally:
         semaphore.release()
 
@@ -452,7 +462,7 @@ def test_cache_failure_falls_back_to_the_provider(monkeypatch) -> None:
     with capture_logs(
         processors=(structlog.contextvars.merge_contextvars,)
     ) as logs:
-        result = llm_service.generate_estimation(TRANSCRIPTION)
+        result = llm_service.generate_estimation(REQUEST)
 
     assert result["cache_hit"] is False
     assert len(fake.calls) == 1
@@ -471,22 +481,25 @@ def test_cache_logs_carry_hit_marker_key_and_saved_cost(monkeypatch) -> None:
     fake = FakeRouter(response=make_response())
     monkeypatch.setattr(llm_service, "_get_router", lambda: fake)
     _enable_cache(monkeypatch)
-    llm_service.generate_estimation(TRANSCRIPTION)
+    llm_service.generate_estimation(REQUEST)
 
     with capture_logs(
         processors=(structlog.contextvars.merge_contextvars,)
     ) as logs:
-        llm_service.generate_estimation(TRANSCRIPTION)
+        llm_service.generate_estimation(REQUEST)
 
     hit = next(event for event in logs if event["event"] == "estimation_completed")
     assert hit["cache_hit"] is True
+    assert hit["prompt_version"] == "v1"
     assert hit["cache_key"]
     assert hit["cost_avoided_usd"] == pytest.approx(0.00042)
 
     with capture_logs(
         processors=(structlog.contextvars.merge_contextvars,)
     ) as miss_logs:
-        llm_service.generate_estimation("otra transcripción distinta " + TRANSCRIPTION)
+        llm_service.generate_estimation(
+            make_request(description="otra descripción distinta " + DESCRIPTION)
+        )
 
     miss = next(
         event
@@ -503,7 +516,7 @@ def test_generating_estimation_logs_parameters_and_prompt_fingerprint(monkeypatc
     with capture_logs(
         processors=(structlog.contextvars.merge_contextvars,)
     ) as logs:
-        llm_service.generate_estimation(TRANSCRIPTION)
+        llm_service.generate_estimation(REQUEST)
 
     started = next(event for event in logs if event["event"] == "generating_estimation")
     assert started["model_alias"] == "estimator"
@@ -512,9 +525,11 @@ def test_generating_estimation_logs_parameters_and_prompt_fingerprint(monkeypatc
     assert started["models"] == ["anthropic/claude-haiku-4-5"]
     fingerprint = started["prompt"]
     assert fingerprint["message_roles"] == ["system", "user"]
-    assert fingerprint["message_lengths"][1] == len(TRANSCRIPTION)
+    assert fingerprint["message_lengths"][1] == len(
+        llm_service._messages_for(REQUEST)[1]["content"]
+    )
     assert len(fingerprint["prompt_sha256"]) == 64
-    assert fingerprint["prompt_version"] == 1
+    assert fingerprint["prompt_version"] == "v1"
 
 
 def test_logs_never_contain_literal_transcription_or_estimation(monkeypatch) -> None:
@@ -525,7 +540,9 @@ def test_logs_never_contain_literal_transcription_or_estimation(monkeypatch) -> 
     with capture_logs(
         processors=(structlog.contextvars.merge_contextvars,)
     ) as logs:
-        llm_service.generate_estimation(f"  reunion   {marker}  ")
+        llm_service.generate_estimation(
+            make_request(description=f"  reunion   {marker}  ")
+        )
 
     assert marker not in str(logs)
 
@@ -544,19 +561,17 @@ def test_finish_reason_is_logged_and_truncation_controls_cache(
     with capture_logs(
         processors=(structlog.contextvars.merge_contextvars,)
     ) as logs:
-        llm_service.generate_estimation(TRANSCRIPTION)
+        llm_service.generate_estimation(REQUEST)
 
     completed = next(event for event in logs if event["event"] == "estimation_completed")
     assert completed["finish_reason"] == expected
     assert completed["complete"] is complete
     key = build_cache_key(
-        [
-            {"role": "system", "content": llm_service.build_system_prompt()},
-            {"role": "user", "content": normalize_transcription(TRANSCRIPTION)},
-        ],
+        llm_service._messages_for(REQUEST),
         llm_service.MAX_TOKENS,
         llm_service.TEMPERATURE,
         get_settings().configured_models(),
+        "v1",
     )
     assert (cache.get(key) is not None) is complete
 
@@ -566,8 +581,8 @@ def test_truncated_response_is_not_reused_from_cache(monkeypatch) -> None:
     fake = FakeRouter(response=make_response(finish_reason="length"))
     monkeypatch.setattr(llm_service, "_get_router", lambda: fake)
 
-    llm_service.generate_estimation(TRANSCRIPTION)
-    llm_service.generate_estimation(TRANSCRIPTION)
+    llm_service.generate_estimation(REQUEST)
+    llm_service.generate_estimation(REQUEST)
 
     assert len(fake.calls) == 2
 
@@ -579,7 +594,7 @@ def test_completion_logs_phase_latencies(monkeypatch) -> None:
     with capture_logs(
         processors=(structlog.contextvars.merge_contextvars,)
     ) as logs:
-        llm_service.generate_estimation(TRANSCRIPTION)
+        llm_service.generate_estimation(REQUEST)
 
     completed = next(event for event in logs if event["event"] == "estimation_completed")
     assert completed["cache_lookup_ms"] is None
@@ -591,12 +606,12 @@ def test_cache_hit_logs_cache_latency_but_no_provider_latency(monkeypatch) -> No
     _enable_cache(monkeypatch)
     fake = FakeRouter(response=make_response())
     monkeypatch.setattr(llm_service, "_get_router", lambda: fake)
-    llm_service.generate_estimation(TRANSCRIPTION)
+    llm_service.generate_estimation(REQUEST)
 
     with capture_logs(
         processors=(structlog.contextvars.merge_contextvars,)
     ) as logs:
-        llm_service.generate_estimation(TRANSCRIPTION)
+        llm_service.generate_estimation(REQUEST)
 
     hit = next(event for event in logs if event["event"] == "estimation_completed")
     assert hit["cache_lookup_ms"] is not None
@@ -624,7 +639,7 @@ def test_fallback_attempts_are_logged_with_the_real_deployment(monkeypatch) -> N
     with capture_logs(
         processors=(structlog.contextvars.merge_contextvars,)
     ) as logs:
-        result = llm_service.generate_estimation(TRANSCRIPTION)
+        result = llm_service.generate_estimation(REQUEST)
 
     attempts = [event for event in logs if event["event"] == "llm_attempt_started"]
     assert [item["deployment"] for item in attempts] == [
@@ -648,7 +663,7 @@ def test_retry_count_is_logged(monkeypatch) -> None:
     with capture_logs(
         processors=(structlog.contextvars.merge_contextvars,)
     ) as logs:
-        llm_service.generate_estimation(TRANSCRIPTION)
+        llm_service.generate_estimation(REQUEST)
 
     attempts = [event for event in logs if event["event"] == "llm_attempt_started"]
     assert any(item["retries"] == 1 for item in attempts)
@@ -671,7 +686,7 @@ def test_failure_attributes_the_real_secondary_deployment(monkeypatch) -> None:
         processors=(structlog.contextvars.merge_contextvars,)
     ) as logs:
         with pytest.raises(llm_service.LLMServiceError):
-            llm_service.generate_estimation(TRANSCRIPTION)
+            llm_service.generate_estimation(REQUEST)
 
     failed = next(event for event in logs if event["event"] == "estimation_failed")
     assert failed["provider"] == "openai"

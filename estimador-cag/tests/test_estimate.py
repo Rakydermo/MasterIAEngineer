@@ -5,8 +5,9 @@ from fastapi.testclient import TestClient
 from app.main import app
 from app.services import llm_service
 from app.services.cache import InMemoryCache
+from tests.helpers import make_payload
 
-FAKE_RESULT = {
+INTERNAL_RESULT = {
     "estimation": "## Estimación de prueba",
     "model": "test-model",
     "provider": "anthropic",
@@ -17,39 +18,38 @@ FAKE_RESULT = {
         "cost_usd": 0.00011,
     },
     "cache_hit": False,
+    "prompt_version": "v1",
+    "duration_ms": 1.0,
 }
 
 
-def _fake_estimation(transcription: str) -> dict:
-    return FAKE_RESULT
+def _fake_estimation(request) -> dict:
+    return INTERNAL_RESULT
 
 
-def test_estimate_returns_contract(monkeypatch) -> None:
+def test_estimate_returns_only_text_and_prompt_version(monkeypatch) -> None:
     monkeypatch.setattr(
         "app.routers.estimations.generate_estimation", _fake_estimation
     )
 
     with TestClient(app) as client:
-        response = client.post(
-            "/api/v1/estimate", json={"transcription": "x" * 60}
-        )
+        response = client.post("/api/v1/estimate", json=make_payload())
 
     assert response.status_code == 200
-    body = response.json()
-    assert body["estimation"] == FAKE_RESULT["estimation"]
-    assert body["model"] == FAKE_RESULT["model"]
-    assert body["provider"] == FAKE_RESULT["provider"]
-    assert body["usage"] == FAKE_RESULT["usage"]
-    assert body["cache_hit"] is False
+    assert response.json() == {
+        "text": INTERNAL_RESULT["estimation"],
+        "prompt_version": "v1",
+    }
+    assert response.headers.get("x-request-id")
 
 
-def test_estimate_rejects_short_transcription(monkeypatch) -> None:
+def test_estimate_rejects_short_description(monkeypatch) -> None:
     called = False
 
-    def _fail_if_called(transcription: str) -> dict:
+    def _fail_if_called(request) -> dict:
         nonlocal called
         called = True
-        return FAKE_RESULT
+        return INTERNAL_RESULT
 
     monkeypatch.setattr(
         "app.routers.estimations.generate_estimation", _fail_if_called
@@ -57,8 +57,29 @@ def test_estimate_rejects_short_transcription(monkeypatch) -> None:
 
     with TestClient(app) as client:
         response = client.post(
-            "/api/v1/estimate", json={"transcription": "corta"}
+            "/api/v1/estimate", json=make_payload(description="corta")
         )
+
+    assert response.status_code == 422
+    assert called is False
+
+
+def test_estimate_rejects_unknown_enum(monkeypatch) -> None:
+    called = False
+
+    def _fail_if_called(request) -> dict:
+        nonlocal called
+        called = True
+        return INTERNAL_RESULT
+
+    monkeypatch.setattr(
+        "app.routers.estimations.generate_estimation", _fail_if_called
+    )
+    payload = make_payload()
+    payload["project_type"] = "unknown"
+
+    with TestClient(app) as client:
+        response = client.post("/api/v1/estimate", json=payload)
 
     assert response.status_code == 422
     assert called is False
@@ -93,19 +114,13 @@ def test_identical_requests_use_the_cache(monkeypatch) -> None:
     cache = InMemoryCache(ttl_s=60)
     monkeypatch.setattr(llm_service, "get_cache", lambda: cache)
 
-    payload = {"transcription": "x" * 60}
+    payload = make_payload()
     with TestClient(app) as client:
         first = client.post("/api/v1/estimate", json=payload)
         second = client.post("/api/v1/estimate", json=payload)
 
     assert first.status_code == 200
     assert second.status_code == 200
-    assert first.json()["cache_hit"] is False
-    assert second.json()["cache_hit"] is True
-    assert second.json()["usage"] == {
-        "input_tokens": 0,
-        "output_tokens": 0,
-        "total_tokens": 0,
-        "cost_usd": 0.0,
-    }
+    assert first.json() == {"text": "## Estimación", "prompt_version": "v1"}
+    assert second.json() == first.json()
     assert len(fake.calls) == 1

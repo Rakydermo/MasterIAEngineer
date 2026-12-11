@@ -2,98 +2,75 @@
 
 ## Purpose
 
-Interfaz web que permite enviar transcripciones al servicio de estimaciones, seguir la respuesta mientras se genera y hacer visible el origen en caché y los metadatos de cada petición sin consultar logs.
+Interfaz web que permite enviar una petición tipada de estimación mediante un formulario y muestra el texto devuelto junto con la versión del prompt, sin acumular historial ni metadatos que el servicio no informa.
 
 ## Requirements
 
-### Requirement: Modos de estimación
+### Requirement: Formulario de parámetros de estimación
 
-La interfaz DEBE (MUST) ofrecer dos modos seleccionables por el usuario: uno que consume el endpoint de streaming y otro que consume el endpoint JSON. El modo de streaming DEBE ser el seleccionado por defecto. Ambos modos DEBEN enviar el mismo cuerpo con la transcripción introducida y DEBEN mostrar la estimación resultante con el mismo conjunto de metadatos.
+La interfaz DEBE (MUST) sustituir la entrada de chat por un formulario con un campo de descripción y selectores para `project_type`, `detail_level` y `output_format`. El envío DEBE (MUST) producir una única petición al endpoint JSON con esos cuatro campos y NO DEBE (MUST NOT) enviar historial, prompt escrito por el usuario ni parámetros distintos de los cuatro declarados.
 
-#### Scenario: Selección por defecto
+#### Scenario: Envío del formulario
 
-- **WHEN** se abre la interfaz por primera vez
-- **THEN** el modo de streaming está activo y el modo JSON disponible para seleccionar
+- **WHEN** el usuario completa los cuatro campos y envía el formulario
+- **THEN** se realiza una única petición `POST /api/v1/estimate` cuyo cuerpo contiene exactamente `description`, `project_type`, `detail_level` y `output_format`
 
-#### Scenario: Misma transcripción en ambos modos
+#### Scenario: Descripción inválida
 
-- **WHEN** el usuario envía una transcripción válida en modo streaming y después la misma en modo JSON
-- **THEN** ambas peticiones usan el mismo cuerpo y ambas muestran estimación, modelo, proveedor, uso y estado de caché
+- **WHEN** la descripción tiene menos de 20 caracteres, supera los 2000 o está vacía
+- **THEN** la interfaz impide el envío o muestra el rechazo del servicio sin presentar una estimación
 
-### Requirement: Renderizado progresivo
+#### Scenario: Sin reenvío por rerender
 
-En modo streaming, la interfaz DEBE (MUST) mostrar el texto de la estimación a medida que llegan los fragmentos, antes de que la respuesta termine. DEBE respetar el orden de los eventos: primero el evento inicial de metadatos, después los fragmentos de texto y finalmente el evento de cierre. Cuando la respuesta provenga de la caché, DEBE mostrar la estimación completa en un único fragmento, sin simular una escritura progresiva que no ocurrió.
+- **WHEN** la interfaz se vuelve a dibujar por cambiar un selector o por cualquier interacción que no sea el envío
+- **THEN** no se realiza ninguna petición adicional
 
-#### Scenario: Respuesta generada por el proveedor
+### Requirement: Resultado con versión del prompt
 
-- **WHEN** el servicio emite varios fragmentos de texto antes del evento de cierre
-- **THEN** la interfaz incorpora cada fragmento al texto visible antes de recibir el evento de cierre
+La interfaz DEBE (MUST) mostrar el texto de la estimación devuelto por el servicio y la versión del prompt informada en la respuesta, sin reconstruir ni inventar metadatos que el servicio no envía.
 
-#### Scenario: Respuesta servida desde la caché
+#### Scenario: Respuesta correcta
 
-- **WHEN** el servicio emite un único fragmento con la estimación completa y marca la respuesta como procedente de la caché
-- **THEN** la interfaz muestra el texto íntegro de una vez y no presenta indicadores de generación token a token
+- **WHEN** el servicio responde 200 con `text` y `prompt_version`
+- **THEN** la interfaz muestra ambos valores juntos
 
-### Requirement: Indicador de caché y metadatos
+#### Scenario: Respuesta sin versión
 
-La interfaz DEBE (MUST) mostrar para cada estimación si la respuesta se sirvió desde la caché, con los valores `HIT` y `MISS` derivados del campo `cache_hit` del evento inicial o de la respuesta JSON. También DEBE mostrar el modelo, el proveedor, los tokens de entrada y salida, el coste estimado en USD y el identificador de petición devuelto por el servicio. En un acierto de caché DEBE mostrar el uso a cero. La interfaz NO DEBE mostrar ni reconstruir la clave interna de la caché.
-
-#### Scenario: Acierto de caché
-
-- **WHEN** la respuesta indica `cache_hit=true`
-- **THEN** la interfaz muestra `HIT`, tokens a cero, `cost_usd` a cero y el identificador de petición, sin mostrar la clave de caché
-
-#### Scenario: Fallo de caché
-
-- **WHEN** la respuesta indica `cache_hit=false`
-- **THEN** la interfaz muestra `MISS` junto al consumo real de tokens y al coste estimado
-
-#### Scenario: Coste no disponible
-
-- **WHEN** el coste estimado es nulo
-- **THEN** la interfaz lo indica como no disponible sin interrumpir la presentación de la estimación
+- **WHEN** una respuesta conforme al contrato anterior no incluye `prompt_version`
+- **THEN** la interfaz indica que la versión no está disponible sin interrumpir la visualización del texto
 
 ### Requirement: Errores visibles
 
-Si el servicio rechaza la petición antes de iniciar el stream, la interfaz DEBE (MUST) mostrar el mensaje de error devuelto y el identificador de petición cuando esté disponible. Si el fallo ocurre después de iniciado el stream, DEBE conservar el texto parcial, marcarlo como incompleto y mostrar el código y el detalle genéricos del evento de error. La interfaz NO DEBE presentar una estimación incompleta como si estuviera terminada ni DEBE añadirla al historial como respuesta válida.
+La interfaz DEBE (MUST) mostrar el mensaje de error devuelto por el servicio y el identificador de petición cuando esté disponible, y NO DEBE (MUST NOT) presentar una respuesta fallida como una estimación válida.
 
 #### Scenario: Validación rechazada
 
-- **WHEN** el servicio responde 422 por una transcripción demasiado corta
-- **THEN** la interfaz muestra el motivo sin mostrar una estimación y sin añadir una respuesta al historial
+- **WHEN** el servicio responde 422 por un campo del formulario inválido
+- **THEN** la interfaz muestra el motivo sin mostrar una estimación
+
+#### Scenario: Fallo del proveedor
+
+- **WHEN** el servicio responde con un error controlado del proveedor
+- **THEN** la interfaz muestra el detalle genérico y el identificador de petición, y no muestra texto de estimación
 
 #### Scenario: Fallo durante el streaming
 
-- **WHEN** el servicio emite fragmentos y después un evento de error
-- **THEN** la interfaz muestra el texto recibido marcado como incompleto junto con el código y el detalle del error
+- **WHEN** una integración que consume el stream recibe un evento `error` tras varios fragmentos
+- **THEN** la interfaz no presenta el texto parcial como estimación completada ni lo añade como respuesta válida
 
 ### Requirement: Sesión sin contexto compartido con el modelo
 
-La interfaz DEBE (MUST) conservar en la sesión del usuario el historial de estimaciones y las métricas acumuladas de peticiones, aciertos de caché, tokens y coste. Cada envío DEBE ser una petición independiente: el historial visible NO DEBE enviarse al servicio como contexto adicional. La interfaz DEBE indicar explícitamente que el historial no se envía al modelo.
+La interfaz DEBE (MUST) tratar cada envío del formulario como una petición independiente que contiene solo los cuatro parámetros del envío. La interfaz NO DEBE (MUST NOT) acumular en la sesión un historial de estimaciones para enviarlo como contexto adicional, y DEBE (MUST) indicar que cada envío es una petición nueva.
 
 #### Scenario: Envíos sucesivos
 
-- **WHEN** el usuario envía dos transcripciones distintas en la misma sesión
-- **THEN** la segunda petición contiene solo su propia transcripción y las métricas de la sesión incluyen ambas peticiones
+- **WHEN** el usuario envía dos combinaciones distintas de parámetros
+- **THEN** la segunda petición contiene solo los parámetros de ese envío
 
 #### Scenario: Aviso de independencia
 
-- **WHEN** se muestra el historial de la sesión
-- **THEN** la interfaz indica que cada envío es una petición nueva y que el historial no se envía al modelo
-
-### Requirement: Repetición y exportación
-
-La interfaz DEBE (MUST) ofrecer una acción para repetir idénticamente la última transcripción enviada, de modo que la petición siguiente produzca un acierto de caché cuando la entrada siga vigente. También DEBE permitir copiar al portapapeles y descargar como fichero markdown la estimación mostrada.
-
-#### Scenario: Repetir idéntica
-
-- **WHEN** el usuario pulsa «Repetir idéntica» después de una estimación
-- **THEN** se envía la misma transcripción y la respuesta muestra `HIT` si la entrada de caché sigue vigente
-
-#### Scenario: Descarga de la estimación
-
-- **WHEN** el usuario descarga la estimación
-- **THEN** obtiene un fichero markdown con el mismo contenido mostrado en pantalla
+- **WHEN** se muestra el formulario
+- **THEN** la interfaz indica que cada envío es una petición nueva y que no se envía historial al modelo
 
 ### Requirement: Punto de entrada en la raíz del proyecto
 
@@ -109,40 +86,4 @@ La interfaz DEBE (MUST) estar disponible mediante un fichero `streamlit_app.py` 
 - **WHEN** se usa cualquiera de los dos puntos de entrada
 - **THEN** ambos ejecutan la misma función de renderizado y muestran el mismo historial, modos y metadatos
 
-### Requirement: Entrada nativa de chat e historial con roles
 
-La interfaz DEBE (MUST) usar `st.chat_input` para escribir o pegar la transcripción y `st.chat_message` para mostrar los mensajes. El historial de la sesión DEBE conservar tanto los turnos del usuario como las estimaciones del asistente, con su rol correspondiente, de modo que varias preguntas seguidas sigan visibles tras cada rerun. La acción de repetir la última transcripción DEBE seguir disponible sin usar el campo de entrada principal.
-
-#### Scenario: Envío desde el campo de chat
-
-- **WHEN** el usuario introduce una transcripción en `st.chat_input` y la envía
-- **THEN** el turno del usuario y la estimación del asistente aparecen en el historial y persisten en el siguiente rerun
-
-#### Scenario: Varios turnos seguidos
-
-- **WHEN** el usuario envía dos transcripciones distintas en la misma sesión
-- **THEN** ambas parejas de mensajes usuario/asistente siguen visibles y cada petición contiene solo su propia transcripción
-
-#### Scenario: Sin reenvío por rerun
-
-- **WHEN** un rerun se produce por cambiar el modo, desplegar un expander o descargar la estimación
-- **THEN** no se envía ninguna petición adicional al servicio
-
-### Requirement: Visibilidad del contexto CAG y de la última llamada
-
-La interfaz DEBE (MUST) mostrar en un panel lateral, en solo lectura, el system prompt activo y el contexto estático inyectado con las estimaciones de ejemplo. También DEBE mostrar las métricas de la última llamada completada: modelo utilizado, tokens de entrada, tokens de salida y tiempo de respuesta en milisegundos, o una indicación de no disponible cuando el servicio no lo informe. El prompt y los ejemplos DEBEN obtenerse del servicio, sin que la interfaz importe la capa de aplicación ni envíe el historial al modelo.
-
-#### Scenario: Contexto visible
-
-- **WHEN** se abre la interfaz con el servicio disponible
-- **THEN** el panel lateral muestra el system prompt del estimador y las estimaciones de ejemplo, sin campos editables
-
-#### Scenario: Métricas de la última llamada
-
-- **WHEN** una petición termina con una estimación completa
-- **THEN** el panel lateral muestra el modelo, los tokens de entrada y salida y el tiempo de respuesta de esa llamada
-
-#### Scenario: Servicio sin contexto disponible
-
-- **WHEN** el servicio no devuelve el contexto o devuelve un error
-- **THEN** la interfaz indica que el contexto no está disponible sin interrumpir el envío de estimaciones

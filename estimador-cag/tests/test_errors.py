@@ -6,8 +6,9 @@ from structlog.testing import capture_logs
 from app.main import app
 from app.schemas.stream import ERROR_DETAILS
 from app.services import llm_service
+from tests.helpers import make_payload
 
-TRANSCRIPTION = "x" * 60
+PAYLOAD = make_payload()
 
 CASES = [
     ("timeout", lambda: llm_service.LLMTimeoutError("slow"), 504, None),
@@ -23,14 +24,14 @@ CASES = [
 def test_each_failure_maps_to_its_status(
     monkeypatch, name, factory, status, retry_after
 ) -> None:
-    def _boom(transcription: str) -> dict:
+    def _boom(request) -> dict:
         raise factory()
 
     monkeypatch.setattr("app.routers.estimations.generate_estimation", _boom)
 
     with TestClient(app) as client:
         response = client.post(
-            "/api/v1/estimate", json={"transcription": TRANSCRIPTION}
+            "/api/v1/estimate", json=PAYLOAD
         )
 
     assert response.status_code == status
@@ -39,14 +40,14 @@ def test_each_failure_maps_to_its_status(
 
 
 def test_provider_message_is_not_leaked(monkeypatch) -> None:
-    def _boom(transcription: str) -> dict:
+    def _boom(request) -> dict:
         raise llm_service.LLMUpstreamError("SECRET-MARKER-123 org_abc")
 
     monkeypatch.setattr("app.routers.estimations.generate_estimation", _boom)
 
     with TestClient(app) as client:
         response = client.post(
-            "/api/v1/estimate", json={"transcription": TRANSCRIPTION}
+            "/api/v1/estimate", json=PAYLOAD
         )
 
     assert response.status_code == 502
@@ -56,7 +57,7 @@ def test_provider_message_is_not_leaked(monkeypatch) -> None:
 
 
 def test_endpoint_error_logs_the_real_attempt_identity(monkeypatch) -> None:
-    def _boom(transcription: str) -> dict:
+    def _boom(request) -> dict:
         llm_service._record_llm_attempt(
             {
                 "model": "gpt-4o-mini",
@@ -79,7 +80,7 @@ def test_endpoint_error_logs_the_real_attempt_identity(monkeypatch) -> None:
             processors=(structlog.contextvars.merge_contextvars,)
         ) as logs:
             response = client.post(
-                "/api/v1/estimate", json={"transcription": TRANSCRIPTION}
+                "/api/v1/estimate", json=PAYLOAD
             )
 
     failed = next(

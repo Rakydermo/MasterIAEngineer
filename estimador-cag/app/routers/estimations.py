@@ -9,9 +9,8 @@ from fastapi import APIRouter, Depends, HTTPException
 from fastapi.sse import EventSourceResponse, ServerSentEvent
 
 from app.config import Settings, get_settings
-from app.context.examples import ESTIMATION_EXAMPLES
-from app.schemas.context import ContextExample, ContextResponse
-from app.schemas.estimation import EstimationRequest, EstimationResponse, TokenUsage
+from app.prompts.loader import DEFAULT_PROMPT_VERSION
+from app.schemas.estimation import EstimationRequest, EstimationResponse
 from app.schemas.stream import (
     ERROR_DETAILS,
     DeltaEvent,
@@ -22,12 +21,7 @@ from app.schemas.stream import (
     StreamEvent,
     StreamMeta,
 )
-from app.services.cache import (
-    Cache,
-    build_cache_key,
-    get_cache,
-    normalize_transcription,
-)
+from app.services.cache import Cache, build_cache_key, get_cache
 from app.services.llm_service import (
     MAX_TOKENS,
     TEMPERATURE,
@@ -39,11 +33,10 @@ from app.services.llm_service import (
     LLMUpstreamError,
     _cache_hit,
     _cache_lookup,
-    _elapsed_ms,
     _get_semaphore,
+    _messages_for,
     _route_fields,
     _translate_error,
-    build_system_prompt,
     generate_estimation,
     open_estimation_stream,
 )
@@ -93,22 +86,11 @@ def _http_error(exc: LLMServiceError) -> HTTPException:
     )
 
 
-@router.get("/context", response_model=ContextResponse)
-def get_context() -> ContextResponse:
-    """Expose the active CAG prompt and its static examples without calling the LLM."""
-    return ContextResponse(
-        system_prompt=build_system_prompt(),
-        examples=[
-            ContextExample.model_validate(example) for example in ESTIMATION_EXAMPLES
-        ],
-    )
-
-
 @router.post("/estimate", response_model=EstimationResponse)
 def create_estimation(request: EstimationRequest) -> EstimationResponse:
-    """Receive a meeting transcription and return a software project estimation."""
+    """Receive a typed estimation request and return text plus its prompt version."""
     try:
-        result = generate_estimation(request.transcription)
+        result = generate_estimation(request)
     except LLMServiceError as exc:
         log.error(
             "estimation_endpoint_error",
@@ -120,13 +102,15 @@ def create_estimation(request: EstimationRequest) -> EstimationResponse:
         )
         raise _http_error(exc) from exc
 
-    return EstimationResponse(**result)
+    return EstimationResponse(
+        text=result["estimation"], prompt_version=result["prompt_version"]
+    )
 
 
 STREAM_DESCRIPTION = (
     "Estimación progresiva con Server-Sent Events. Eventos, en orden: "
     "`meta` con `cache_hit`; `delta` con fragmentos de markdown en texto crudo; "
-    "`done` con model, provider, usage y cache_hit; o `error` con code, detail y "
+    "`done` con text y prompt_version; o `error` con code, detail y "
     "request_id si el proveedor falla despues del primer fragmento. "
     "El cliente debe usar fetch con ReadableStream: EventSource no permite POST. "
     "No se emiten los campos SSE id ni retry porque el stream no es reanudable."
@@ -153,14 +137,15 @@ def stream_preflight(request: EstimationRequest) -> StreamPreflight:
     request_id = structlog.contextvars.get_contextvars().get("request_id", "unknown")
     started = time.perf_counter()
     settings = get_settings()
-    messages = [
-        {"role": "system", "content": build_system_prompt()},
-        {"role": "user", "content": normalize_transcription(request.transcription)},
-    ]
+    messages = _messages_for(request)
     cache = get_cache()
     cache_key = (
         build_cache_key(
-            messages, MAX_TOKENS, TEMPERATURE, settings.configured_models()
+            messages,
+            MAX_TOKENS,
+            TEMPERATURE,
+            settings.configured_models(),
+            DEFAULT_PROMPT_VERSION,
         )
         if cache is not None
         else None
@@ -196,6 +181,7 @@ def stream_preflight(request: EstimationRequest) -> StreamPreflight:
         request_id,
         cache_lookup_ms,
         started,
+        DEFAULT_PROMPT_VERSION,
     )
     try:
         first_event = next(iterator)
@@ -247,11 +233,8 @@ def create_estimation_stream(
         yield ServerSentEvent(
             event="done",
             data=StreamDone(
-                model=cached["model"],
-                provider=cached["provider"],
-                usage=TokenUsage(**cached["usage"]),
-                cache_hit=True,
-                duration_ms=_elapsed_ms(preflight.started),
+                text=cached["estimation"],
+                prompt_version=cached.get("prompt_version", DEFAULT_PROMPT_VERSION),
             ).model_dump(),
         )
         return

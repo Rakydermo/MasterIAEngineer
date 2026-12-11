@@ -12,8 +12,8 @@ from litellm import Router
 from litellm.router import RetryPolicy
 
 from app.config import Settings, get_settings, split_model_id
-from app.context.examples import ESTIMATION_EXAMPLES, format_examples_for_prompt
-from app.schemas.estimation import TokenUsage
+from app.prompts.loader import DEFAULT_PROMPT_VERSION, render_estimation_prompt
+from app.schemas.estimation import EstimationRequest
 from app.schemas.stream import (
     ERROR_DETAILS,
     DeltaEvent,
@@ -28,7 +28,7 @@ from app.services.cache import (
     Cache,
     build_cache_key,
     get_cache,
-    normalize_transcription,
+    normalize_description,
     prompt_fingerprint,
     reset_cache_state,
     short_cache_key,
@@ -81,28 +81,15 @@ class LLMCapacityError(LLMServiceError):
     """The local concurrency limit is exhausted."""
 
 
-def build_system_prompt() -> str:
-    """Construct the system prompt with role definition and reference examples."""
-    examples_text = format_examples_for_prompt(ESTIMATION_EXAMPLES)
-    return (
-        "You are a senior software consultant with 15+ years of experience in project "
-        "estimation. Your task is to produce a detailed software project estimation based "
-        "on a meeting transcription provided by the user.\n\n"
-        "Below are reference estimations from previous projects. Use them as a guide for "
-        "structure, level of detail, and realistic pricing. Adapt the content to match the "
-        "specific project described in the transcription.\n\n"
-        "Your output MUST follow this exact format:\n"
-        "- Project title as an H2 heading\n"
-        "- A task breakdown table with columns: Task, Hours, Cost (EUR)\n"
-        "- Total hours\n"
-        "- Total cost in EUR\n"
-        "- Recommended team composition\n"
-        "- Estimated duration in weeks\n\n"
-        "Use a developer rate of approximately 62.50 EUR/hour (500 EUR/day) and a designer "
-        "rate of approximately 50 EUR/hour (400 EUR/day). Provide realistic, well-justified "
-        "numbers.\n\n"
-        f"{examples_text}"
-    )
+def _messages_for(
+    request: EstimationRequest, version: str = DEFAULT_PROMPT_VERSION
+) -> list[dict[str, str]]:
+    """Render the versioned prompt and normalize its user message for caching."""
+    system, user = render_estimation_prompt(request, version)
+    return [
+        {"role": "system", "content": system},
+        {"role": "user", "content": normalize_description(user)},
+    ]
 
 
 def _build_timeout(settings: Settings) -> httpx.Timeout:
@@ -342,7 +329,7 @@ def _completion_cost(response: Any) -> float | None:
 
 
 def _normalize_response(
-    response: Any, settings: Settings, finish_reason: str
+    response: Any, settings: Settings, finish_reason: str, prompt_version: str
 ) -> dict[str, Any]:
     """Turn a LiteLLM response into the service contract."""
     usage = getattr(response, "usage", None)
@@ -376,6 +363,7 @@ def _normalize_response(
             "cost_usd": cost,
         },
         "cache_hit": False,
+        "prompt_version": prompt_version,
     }
     return result
 
@@ -426,6 +414,7 @@ def _cache_store(cache: Cache, key: str, result: dict[str, Any]) -> None:
         "model": result["model"],
         "provider": result["provider"],
         "usage": dict(result["usage"]),
+        "prompt_version": result["prompt_version"],
     }
     try:
         cache.set(key, entry)
@@ -452,6 +441,7 @@ def _cache_hit(
         },
         "cache_hit": True,
         "duration_ms": _elapsed_ms(started),
+        "prompt_version": cached.get("prompt_version", DEFAULT_PROMPT_VERSION),
     }
     log.info(
         "estimation_completed",
@@ -463,23 +453,29 @@ def _cache_hit(
         cache_lookup_ms=cache_lookup_ms,
         provider=result["provider"],
         model=result["model"],
+        prompt_version=result["prompt_version"],
     )
     return result
 
 
-def generate_estimation(transcription: str) -> dict:
-    """Generate a software estimation from a meeting transcription using the configured LLM."""
+def generate_estimation(
+    request: EstimationRequest, version: str = DEFAULT_PROMPT_VERSION
+) -> dict:
+    """Generate a software estimation from a typed request using the configured LLM."""
     started = time.perf_counter()
     _last_attempt.set(None)
     _attempts.set([])
     settings = get_settings()
-    messages = [
-        {"role": "system", "content": build_system_prompt()},
-        {"role": "user", "content": normalize_transcription(transcription)},
-    ]
+    messages = _messages_for(request, version)
     cache = get_cache()
     cache_key = (
-        build_cache_key(messages, MAX_TOKENS, TEMPERATURE, settings.configured_models())
+        build_cache_key(
+            messages,
+            MAX_TOKENS,
+            TEMPERATURE,
+            settings.configured_models(),
+            version,
+        )
         if cache is not None
         else None
     )
@@ -490,7 +486,7 @@ def generate_estimation(transcription: str) -> dict:
         models=settings.configured_models(),
         max_tokens=MAX_TOKENS,
         temperature=TEMPERATURE,
-        prompt=prompt_fingerprint(messages),
+        prompt=prompt_fingerprint(messages, version),
     )
 
     cache_lookup_ms: float | None = None
@@ -523,7 +519,7 @@ def generate_estimation(transcription: str) -> dict:
     provider_ms = round((time.perf_counter() - provider_started) * 1000, 1)
     reason = _finish_reason(response)
     complete = not _is_truncated(reason)
-    result = _normalize_response(response, settings, reason)
+    result = _normalize_response(response, settings, reason, version)
     result["duration_ms"] = _elapsed_ms(started)
     if cache is not None and cache_key is not None and complete:
         _cache_store(cache, cache_key, result)
@@ -537,6 +533,7 @@ def generate_estimation(transcription: str) -> dict:
         cost_avoided_usd=None,
         provider=result["provider"],
         model=result["model"],
+        prompt_version=version,
         input_tokens=result["usage"]["input_tokens"],
         output_tokens=result["usage"]["output_tokens"],
         total_tokens=result["usage"]["total_tokens"],
@@ -619,6 +616,7 @@ def open_estimation_stream(
     request_id: str,
     cache_lookup_ms: float | None = None,
     started: float | None = None,
+    prompt_version: str = DEFAULT_PROMPT_VERSION,
 ) -> Iterator[StreamEvent]:
     """Yield estimation fragments, then a terminal event, holding a concurrency slot.
 
@@ -643,7 +641,7 @@ def open_estimation_stream(
         models=settings.configured_models(),
         max_tokens=MAX_TOKENS,
         temperature=TEMPERATURE,
-        prompt=prompt_fingerprint(messages),
+        prompt=prompt_fingerprint(messages, prompt_version),
     )
 
     provider_started = time.perf_counter()
@@ -685,6 +683,7 @@ def open_estimation_stream(
             "provider": provider,
             "usage": usage_payload,
             "cache_hit": False,
+            "prompt_version": prompt_version,
         }
         if cache is not None and cache_key is not None and complete:
             _cache_store(cache, cache_key, result)
@@ -699,6 +698,7 @@ def open_estimation_stream(
             cost_avoided_usd=None,
             provider=provider,
             model=model,
+            prompt_version=prompt_version,
             input_tokens=usage_payload["input_tokens"],
             output_tokens=usage_payload["output_tokens"],
             total_tokens=usage_payload["total_tokens"],
@@ -710,13 +710,7 @@ def open_estimation_stream(
             **_route_fields(),
         )
         yield DoneEvent(
-            StreamDone(
-                model=model,
-                provider=provider,
-                usage=TokenUsage(**usage_payload),
-                cache_hit=False,
-                duration_ms=duration_ms,
-            )
+            StreamDone(text=estimation, prompt_version=prompt_version)
         )
     except LLMServiceError as exc:
         _log_failure(

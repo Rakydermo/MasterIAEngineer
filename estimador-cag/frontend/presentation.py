@@ -1,96 +1,62 @@
-"""Pure presentation helpers shared by the Streamlit UI and its tests."""
+"""Pure helpers shared by the form UI and its tests."""
 
 from __future__ import annotations
 
 from typing import Any
 
-DEFAULT_MODE = "SSE"
-MODES = ("SSE", "JSON")
+PROJECT_TYPES = (
+    ("mobile_app", "Aplicación móvil"),
+    ("web_saas", "SaaS web"),
+    ("internal_tool", "Herramienta interna"),
+    ("data_pipeline", "Pipeline de datos"),
+)
+
+DETAIL_LEVELS = (
+    ("summary", "Resumen"),
+    ("medium", "Medio"),
+    ("detailed", "Detallado"),
+)
+
+OUTPUT_FORMATS = (
+    ("phases_table", "Tabla de fases"),
+    ("line_items", "Partidas"),
+    ("narrative", "Narrativa"),
+)
 
 
-def request_payload(transcription: str) -> dict[str, str]:
+def request_payload(
+    description: str,
+    project_type: str,
+    detail_level: str,
+    output_format: str,
+) -> dict[str, str]:
     """Build the only body the service accepts: no conversation history."""
-    return {"transcription": transcription}
-
-
-def cache_badge(cache_hit: bool | None) -> str:
-    """Return the visible cache marker."""
-    return "HIT" if cache_hit else "MISS"
-
-
-def cost_text(cost_usd: float | None) -> str:
-    """Render a missing price without breaking the response card."""
-    return "no disponible" if cost_usd is None else f"${cost_usd:.6f}"
-
-
-def duration_text(duration_ms: float | None) -> str:
-    """Render the last call latency, or its absence."""
-    return "no disponible" if duration_ms is None else f"{duration_ms:.0f} ms"
-
-
-def last_call_text(last: dict[str, Any] | None) -> str:
-    """Summarize the last completed estimation for the sidebar."""
-    if not last:
-        return "Sin llamadas aún"
-    usage = last.get("usage") or {}
-    return (
-        f"{last.get('provider', '?')}/{last.get('model', '?')} · "
-        f"tokens {usage.get('input_tokens', 0)}/{usage.get('output_tokens', 0)} · "
-        f"tiempo {duration_text(last.get('duration_ms'))}"
-    )
-
-
-def metadata_text(
-    *,
-    cache_hit: bool | None,
-    model: str,
-    provider: str,
-    usage: dict[str, Any],
-    request_id: str | None,
-) -> str:
-    """Build the metadata caption shown under every estimation."""
-    input_tokens = usage.get("input_tokens", 0)
-    output_tokens = usage.get("output_tokens", 0)
-    return (
-        f"**{cache_badge(cache_hit)}** · {provider}/{model} · "
-        f"tokens {input_tokens}/{output_tokens} · "
-        f"coste {cost_text(usage.get('cost_usd'))} · "
-        f"request_id `{request_id or 'desconocido'}`"
-    )
-
-
-def is_complete(has_done: bool, has_error: bool) -> bool:
-    """Only complete estimations may be stored in the visible history."""
-    return has_done and not has_error
-
-
-def new_metrics() -> dict[str, int | float]:
-    """Return the per-session counters."""
     return {
-        "requests": 0,
-        "hits": 0,
-        "input_tokens": 0,
-        "output_tokens": 0,
-        "cost_usd": 0.0,
+        "description": description,
+        "project_type": project_type,
+        "detail_level": detail_level,
+        "output_format": output_format,
     }
 
 
-def record_estimation(
-    metrics: dict[str, int | float],
-    *,
-    cache_hit: bool,
-    usage: dict[str, Any],
-) -> dict[str, int | float]:
-    """Return updated session counters after one completed estimation."""
-    updated = dict(metrics)
-    updated["requests"] = int(updated["requests"]) + 1
-    updated["hits"] = int(updated["hits"]) + int(cache_hit)
-    updated["input_tokens"] = int(updated["input_tokens"]) + int(
-        usage.get("input_tokens", 0)
-    )
-    updated["output_tokens"] = int(updated["output_tokens"]) + int(
-        usage.get("output_tokens", 0)
-    )
-    cost = usage.get("cost_usd")
-    updated["cost_usd"] = float(updated["cost_usd"]) + (float(cost) if cost else 0.0)
-    return updated
+def value_from_label(options: tuple[tuple[str, str], ...], label: str) -> str:
+    """Translate a visible label back to its enum value."""
+    return next(value for value, text in options if text == label)
+
+
+def result_caption(prompt_version: str | None) -> str:
+    """Explain the only metadata the response carries."""
+    if not prompt_version:
+        return "Versión del prompt no disponible"
+    return f"Versión del prompt: `{prompt_version}`"
+
+
+def error_text(detail: str, request_id: str | None) -> str:
+    """Render a service error without inventing detail."""
+    suffix = f" (request_id: {request_id or 'desconocido'})"
+    return detail + suffix
+
+
+def text_from_response(body: dict[str, Any]) -> tuple[str, str | None]:
+    """Read the public contract, tolerating an older response without version."""
+    return str(body.get("text", "")), body.get("prompt_version")

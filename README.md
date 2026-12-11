@@ -1,6 +1,6 @@
 # Estimador CAG — Servicio de estimación de software con IA
 
-API FastAPI que convierte la transcripción de una reunión en una estimación de software en markdown, generada por un LLM. Arquitectura **CAG (Cache-Augmented Generation)**: el contexto son ejemplos estáticos incluidos en el prompt; no hay base de datos vectorial, retrieval ni persistencia de transcripciones. El **cache exacto** opcional reutiliza respuestas ya generadas como optimización, nunca como fuente de contexto.
+API FastAPI que convierte una petición tipada (descripción, tipo de proyecto, nivel de detalle y formato de salida) en una estimación de software en markdown, generada por un LLM. El prompt vive en el backend como plantilla Jinja2 versionada, no en el textarea del usuario. Arquitectura **CAG (Cache-Augmented Generation)**: el contexto son ejemplos estáticos incluidos en la plantilla; no hay base de datos vectorial, retrieval ni persistencia de descripciones. El **cache exacto** opcional reutiliza respuestas ya generadas como optimización, nunca como fuente de contexto.
 
 **Documentación completa del servicio, contrato HTTP/SSE y configuración:** [`estimador-cag/README.md`](estimador-cag/README.md).
 
@@ -9,14 +9,14 @@ API FastAPI que convierte la transcripción de una reunión en una estimación d
 | Capacidad | Detalle |
 |---|---|
 | `GET /health` | Estado, versión y entorno |
-| `GET /api/v1/context` | System prompt activo y ejemplos estáticos del CAG, solo lectura |
-| `POST /api/v1/estimate` | Estimación JSON con `estimation`, `model`, `provider`, `usage` (incluido `cost_usd`), `cache_hit` y `duration_ms` |
-| `POST /api/v1/estimate/stream` | Estimación progresiva por SSE: `meta` → `delta`* → `done` (con `duration_ms`), o `error` tras el primer fragmento |
-| Abstracción LLM | `litellm.Router` bajo el alias `estimator`, failover ordenado (`order` 1/2), timeouts, reintentos y concurrencia acotada |
-| Cache exacto | Opcional, en Redis o en memoria; clave SHA-256 de mensajes, parámetros y despliegues; fail-open |
-| Trazabilidad | `X-Request-ID` en toda respuesta, logs estructurados con huella del prompt, `finish_reason`, ruta de failover y latencias |
+| `POST /api/v1/estimate` | Estimación JSON con `text` y `prompt_version` |
+| `POST /api/v1/estimate/stream` | Estimación progresiva por SSE: `meta` → `delta`* → `done` (`text`, `prompt_version`), o `error` tras el primer fragmento |
+| Prompt versionado | `app/prompts/estimation/v1/*.j2` + loader con `StrictUndefined`; la versión viaja en respuesta, log y cache |
+| Abstracción LLM | `litellm.Router` bajo el alias `estimator`, failover ordenado, timeouts, reintentos y concurrencia acotada |
+| Cache exacto | Opcional, en Redis o en memoria; clave SHA-256 de mensajes, parámetros, despliegues y versión del prompt; fail-open |
+| Trazabilidad | `X-Request-ID` en toda respuesta, logs estructurados con huella del prompt, `finish_reason`, ruta de llamada y latencias |
 | Errores | Taxonomía estable: 422, 500, 502, 503 (con `Retry-After`) y 504, sin filtrar mensajes del proveedor |
-| Interfaz web | `streamlit_app.py`: chat con `st.chat_input`, modos SSE y JSON, `HIT`/`MISS`, contexto CAG y métricas de la última llamada |
+| Interfaz web | `streamlit_app.py`: formulario tipado con `st.form`, sin chat ni historial |
 | Arnés de revisión | Skill `review-exercise` para revisar ejercicios semanales contra su enunciado |
 
 ## Puesta en marcha
@@ -45,10 +45,15 @@ El servicio queda en `http://127.0.0.1:8000`; Swagger UI en `/docs` y ReDoc en `
 ```bash
 curl -X POST http://127.0.0.1:8000/api/v1/estimate \
   -H "Content-Type: application/json" \
-  -d '{"transcription": "Reunión: el cliente necesita una plataforma web de inventario con alertas de reposición y panel de métricas."}'
+  -d '{
+    "description": "Plataforma web para gestionar inventarios con alertas y panel de metricas",
+    "project_type": "web_saas",
+    "detail_level": "medium",
+    "output_format": "phases_table"
+  }'
 ```
 
-La transcripción debe tener entre 50 y 50.000 caracteres y contenido no blanco. Para ver el streaming, usa `POST /api/v1/estimate/stream` con el mismo cuerpo; el cliente debe usar `fetch` con `ReadableStream` (`EventSource` no permite POST). El ejemplo completo está en el README del servicio.
+Respuesta: `{"text": "...", "prompt_version": "v1"}`. `description` va de 20 a 2000 caracteres; los enums son `project_type` (`mobile_app`, `web_saas`, `internal_tool`, `data_pipeline`), `detail_level` (`summary`, `medium`, `detailed`) y `output_format` (`phases_table`, `line_items`, `narrative`). Para streaming, usa `POST /api/v1/estimate/stream` con el mismo cuerpo y `fetch` con `ReadableStream` (`EventSource` no permite POST).
 
 ### Interfaz Streamlit
 
@@ -58,7 +63,7 @@ uv sync --group ui
 uv run --group ui streamlit run streamlit_app.py
 ```
 
-`frontend/app.py` sigue siendo válido como entry point alternativo: ambos llaman a la misma función `render()`. La UI consume el servicio por HTTP: no importa `app/`, no comparte estado y el historial visible no se envía al modelo. Lee la URL base de `UI_API_BASE_URL` (por defecto `http://127.0.0.1:8000`). La entrada usa `st.chat_input`; el sidebar muestra el system prompt y los ejemplos del CAG en solo lectura, junto con modelo, tokens y tiempo de la última llamada.
+`frontend/app.py` sigue siendo válido como entry point alternativo: ambos llaman a la misma función `render()`. La UI consume el servicio por HTTP: no importa `app/`, no comparte estado y cada envío del formulario es una petición independiente. Lee la URL base de `UI_API_BASE_URL` (por defecto `http://127.0.0.1:8000`). El formulario captura descripción, tipo de proyecto, nivel de detalle y formato de salida, y muestra el markdown junto a `prompt_version`.
 
 ### Tests y calidad
 
@@ -69,7 +74,7 @@ uv run --group dev --group ui pytest
 uv run ruff check .
 ```
 
-Los tests son sin red, sin Redis y sin claves reales: mockean el Router y usan un cache en memoria. Los tests de la interfaz usan `AppTest` y requieren el grupo `ui`. Desde la raíz, `openspec validate --all` valida la planificación.
+Los tests son sin red, sin Redis y sin claves reales: mockean el Router y usan un cache en memoria. Cubren el renderizado de plantillas, el contrato tipado, la validación 422, el stream SSE, la taxonomía de errores, el semáforo, el cache exacto, los logs, `X-Request-ID` y el formulario con `AppTest`. Desde la raíz, `openspec validate --all` valida la planificación.
 
 ## Estructura del repositorio
 
@@ -79,10 +84,10 @@ Los tests son sin red, sin Redis y sin claves reales: mockean el Router y usan u
 ├── README.md                  # Esta vista general
 ├── s03_exercise.txt           # Enunciados de ejercicios (versionados)
 ├── estimador-cag/
-│   ├── app/                   # FastAPI: routers, servicios, esquemas, middleware y contexto CAG
+│   ├── app/                   # FastAPI: routers, servicios, esquemas, prompts y middleware
 │   ├── streamlit_app.py      # Entry point de la interfaz Streamlit
 │   ├── frontend/              # Interfaz Streamlit (grupo de dependencias `ui`)
-│   ├── tests/                 # Tests de health, estimación, streaming, cache, errores y UI
+│   ├── tests/                 # Tests de prompts, contrato, streaming, cache, errores y UI
 │   ├── docs/openapi.json      # Esquema OpenAPI exportado
 │   ├── pyproject.toml         # Dependencias (`dev`, `ui`) y configuración de ruff/pytest
 │   └── docker-compose.yml     # Servicio + Redis
@@ -96,18 +101,7 @@ Los tests son sin red, sin Redis y sin claves reales: mockean el Router y usan u
 
 `openspec/` es la fuente de planificación. Las skills y comandos `openspec-*` repartidos por `.agents/`, `.claude/`, `.github/`, `.opencode/` y otros directorios son copias generadas: edita `openspec/` o regenera con `openspec update`.
 
-Specs canónicas en `openspec/specs/`: `estimations`, `llm-abstraction`, `streamlit-ui` y `exercise-review`. No hay cambios activos; todos están archivados en `openspec/changes/archive/`:
-
-| Change | Aporte |
-|---|---|
-| `2026-11-26-estimador-cag` | Servicio base: `/health`, `POST /api/v1/estimate`, contexto CAG y tests |
-| `2026-11-28-abstraccion-llm` | `litellm.Router`, alias lógico, failover, timeouts, concurrencia y taxonomía de errores |
-| `2026-11-30-cache-exacto-redis` | Cache exacto opcional, normalización, `cache_hit` y degradación fail-open |
-| `2026-11-30-streaming-sse-estimaciones` | Endpoint SSE, eventos `meta`/`delta`/`done`/`error` y presupuesto wall-clock |
-| `2026-11-30-trazabilidad-logging-llm` | Huella del prompt, `finish_reason`, ruta de llamada, latencias y `request_completed` |
-| `2026-11-30-ui-streamlit` | Interfaz web SSE/JSON con metadatos, cache visible y métricas de sesión |
-| `2026-11-30-validacion-ejercicios-lab` | Skill `review-exercise`, helper `lab.sh` y salidas en `reports/` |
-| `2026-12-01-ui-s03-entregable-chat-contexto` | `streamlit_app.py`, `st.chat_input`, historial con roles, `GET /api/v1/context` y `duration_ms` |
+Specs canónicas en `openspec/specs/`: `estimations`, `llm-abstraction`, `streamlit-ui` y `exercise-review`. Los cambios archivados están en `openspec/changes/archive/`. Hay un change activo, `2026-12-11-formulario-tipado-y-prompts-versionados`, que sustituye la transcripción libre y el chat por un contrato tipado y prompts versionados.
 
 ## Revisión de ejercicios
 

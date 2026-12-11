@@ -1,7 +1,7 @@
 # estimations Specification
 
 ## Purpose
-Expone una API HTTP que recibe la transcripción de una reunión y devuelve una estimación de software generada por un LLM, sin persistir datos ni recuperar contexto externo (arquitectura CAG).
+Expone una API HTTP que recibe una petición tipada con la descripción de un proyecto y sus parámetros, devuelve el texto de una estimación de software generada por un LLM junto con la versión del prompt, sin persistir datos ni recuperar contexto externo (arquitectura CAG).
 
 ## Requirements
 
@@ -14,34 +14,53 @@ El servicio DEBE (MUST) exponer `GET /health` y responder 200 con el estado, la 
 - **WHEN** se solicita `GET /health`
 - **THEN** responde 200 con `status: "healthy"`, `version` y `environment`
 
-### Requirement: Estimación desde transcripción
+### Requirement: Estimación desde petición tipada
 
-El servicio DEBE (MUST) aceptar `POST /api/v1/estimate` con un cuerpo JSON `{"transcription": "..."}`, donde la transcripción tenga entre 50 y 50.000 caracteres y contenga al menos un carácter no blanco, y DEBE devolver la estimación en markdown junto con el modelo, el proveedor, el uso de tokens, el coste estimado en USD y si la respuesta se sirvió desde el cache.
+El servicio DEBE (MUST) aceptar `POST /api/v1/estimate` con un cuerpo JSON que contenga `description` (entre 20 y 2000 caracteres, con al menos un carácter no blanco), `project_type`, `detail_level` y `output_format`, siendo los tres últimos valores de listas cerradas, y DEBE (MUST) responder 200 con `{"text": "...", "prompt_version": "..."}`. La respuesta NO DEBE (MUST NOT) incluir campos de proveedor, modelo, uso de tokens, coste, estado de cache ni duración.
 
-#### Scenario: Transcripción válida
+#### Scenario: Petición tipada válida
 
-- **WHEN** se envía una transcripción de entre 50 y 50.000 caracteres con contenido real
-- **THEN** responde 200 con `estimation`, `model`, `provider`, `cache_hit` y `usage` (tokens de entrada, salida, total y `cost_usd`)
+- **WHEN** se envían los cuatro campos con valores válidos
+- **THEN** responde 200 con `text` y `prompt_version`, y el texto se ha generado con la plantilla de esa versión
 
-#### Scenario: Coste no disponible
+#### Scenario: Descripción demasiado corta
 
-- **WHEN** el modelo que responde no está en la tabla de precios de LiteLLM
-- **THEN** responde 200 igualmente y `usage.cost_usd` vale `null`, sin hacer fallar la petición
+- **WHEN** `description` tiene menos de 20 caracteres
+- **THEN** responde 422 y no se invoca al proveedor
 
-#### Scenario: Respuesta servida desde el cache
+#### Scenario: Descripción demasiado larga
 
-- **WHEN** la petición coincide con una estimación cacheada vigente
-- **THEN** responde 200 con la misma `estimation`, `cache_hit` vale `true` y `usage` informa de cero tokens y `cost_usd` igual a `0.0`
+- **WHEN** `description` supera los 2000 caracteres
+- **THEN** responde 422 indicando el límite y no se invoca al proveedor
 
-#### Scenario: Transcripción inválida
+#### Scenario: Descripción solo en blanco
 
-- **WHEN** falta la transcripción, tiene menos de 50 caracteres o está formada solo por espacios en blanco
-- **THEN** responde 422 y no se llama al proveedor LLM
+- **WHEN** `description` contiene únicamente espacios en blanco
+- **THEN** responde 422 y no se invoca al proveedor
 
-#### Scenario: Transcripción demasiado larga
+#### Scenario: Valor de enum desconocido
 
-- **WHEN** la transcripción supera los 50.000 caracteres
-- **THEN** responde 422 indicando el límite y no se llama al proveedor LLM
+- **WHEN** cualquiera de `project_type`, `detail_level` u `output_format` no pertenece a su lista cerrada
+- **THEN** responde 422 y no se invoca al proveedor
+
+#### Scenario: Campo ausente
+
+- **WHEN** falta alguno de los cuatro campos
+- **THEN** responde 422 y no se invoca al proveedor
+
+### Requirement: Versión del prompt observable
+
+Toda respuesta de estimación DEBE (MUST) incluir `prompt_version` con la versión de la plantilla efectivamente usada, tanto en una generación nueva como en una respuesta servida desde el cache, y la huella del prompt registrada en el log DEBE (MUST) identificar esa misma versión.
+
+#### Scenario: Generación nueva
+
+- **WHEN** la estimación se genera llamando al proveedor
+- **THEN** `prompt_version` coincide con la versión de la plantilla renderizada y aparece en la huella del log
+
+#### Scenario: Respuesta cacheada
+
+- **WHEN** la estimación se sirve desde el cache
+- **THEN** `prompt_version` sigue siendo la de la entrada cacheada y no se informa una versión distinta
 
 ### Requirement: Error controlado del LLM
 
@@ -79,17 +98,17 @@ Si la llamada al proveedor LLM falla, el servicio DEBE (MUST) responder con un c
 
 ### Requirement: Sin persistencia ni retrieval (CAG)
 
-El servicio DEBE (MUST) no guardar transcripciones ni historial de peticiones, y no DEBE consultar fuentes externas para construir el contexto. El contexto DEBE limitarse a los ejemplos estáticos incluidos en el prompt. El servicio PUEDE (MAY) cachear estimaciones ya generadas y servirlas ante una petición idéntica; esa cache no es una fuente de contexto y no modifica los ejemplos que alimentan el prompt.
+El servicio DEBE (MUST) no guardar `description` ni historial de peticiones, y no DEBE (MUST NOT) consultar fuentes externas para construir el contexto. El contexto DEBE (MUST) limitarse a los ejemplos estáticos incluidos en la plantilla versionada. El servicio PUEDE (MAY) cachear estimaciones ya generadas y servirlas ante una petición idéntica; esa cache no es una fuente de contexto y no modifica los ejemplos que alimentan el prompt.
 
 #### Scenario: Peticiones independientes
 
-- **WHEN** se envían dos estimaciones con transcripciones distintas
-- **THEN** la segunda se genera con el mismo contexto estático que la primera, sin depender de ella, y la transcripción no se persiste
+- **WHEN** se envían dos estimaciones con descripciones o parámetros distintos
+- **THEN** la segunda se genera con el mismo contexto estático y la misma versión de plantilla que la primera, sin depender de ella, y `description` no se persiste
 
 #### Scenario: El cache no es retrieval
 
 - **WHEN** una petición se resuelve desde el cache
-- **THEN** la respuesta no incorpora contexto adicional: es la estimación previamente generada con el mismo prompt estático
+- **THEN** la respuesta no incorpora contexto adicional: es la estimación previamente generada con la misma plantilla versionada
 
 ### Requirement: Identificador de petición
 
@@ -136,31 +155,36 @@ El servicio DEBE (MUST) emitir un evento de log estructurado por cada respuesta 
 
 ### Requirement: Estimación en streaming por SSE
 
-El servicio DEBE (MUST) aceptar `POST /api/v1/estimate/stream` con el mismo cuerpo JSON y las mismas reglas de validación que `POST /api/v1/estimate`, y DEBE responder `Content-Type: text/event-stream` cuando la petición sea válida. La respuesta DEBE emitir, en orden, un evento `meta`, uno o más eventos `delta` con fragmentos de la estimación en markdown como dato crudo —sin comillas JSON añadidas ni escape— y un evento `done` final con `model`, `provider`, `usage` (tokens de entrada, salida, total y `cost_usd`) y `cache_hit`. Los eventos NO DEBEN (MUST NOT) incluir los campos SSE `id` ni `retry`. Toda respuesta DEBE (MUST) incluir la cabecera `X-Request-ID` generada por el servicio.
+El servicio DEBE (MUST) aceptar `POST /api/v1/estimate/stream` con el mismo cuerpo tipado y las mismas reglas de validación que `POST /api/v1/estimate`, y DEBE (MUST) responder `Content-Type: text/event-stream` cuando la petición sea válida. La respuesta DEBE (MUST) emitir, en orden, un evento `meta`, uno o más eventos `delta` con fragmentos de la estimación en markdown como dato crudo —sin comillas JSON añadidas ni escape— y un evento `done` final con `text` y `prompt_version`. Los eventos NO DEBEN (MUST NOT) incluir los campos SSE `id` ni `retry`. Toda respuesta DEBE (MUST) incluir la cabecera `X-Request-ID` generada por el servicio.
 
 #### Scenario: Flujo completo de streaming
 
-- **WHEN** se envía una transcripción válida al endpoint de streaming
-- **THEN** responde 200 con `Content-Type: text/event-stream`, emite `meta` antes que cualquier `delta`, emite fragmentos de texto progresivamente y cierra con un evento `done` que contiene `model`, `provider`, `usage` y `cache_hit=false`
+- **WHEN** se envía una petición tipada válida al endpoint de streaming
+- **THEN** responde 200 con `Content-Type: text/event-stream`, emite `meta` antes que cualquier `delta`, emite fragmentos de texto progresivamente y cierra con un evento `done` que contiene `text` y `prompt_version`
 
 #### Scenario: Transcripción inválida
 
-- **WHEN** falta la transcripción, tiene menos de 50 caracteres, supera los 50.000 o está formada solo por espacios en blanco
+- **WHEN** falta un campo, `description` está fuera de longitud o un enum no es válido
 - **THEN** responde 422 antes de iniciar el stream, incluye `X-Request-ID` y no llama al proveedor LLM
-
-#### Scenario: Estimación servida desde el cache
-
-- **WHEN** la petición coincide con una estimación cacheada vigente
-- **THEN** emite `meta` con `cache_hit=true`, un único evento `delta` con la estimación completa y `done` con cero tokens y `cost_usd` igual a `0.0`, sin invocar al proveedor
 
 #### Scenario: Coste no disponible en streaming
 
 - **WHEN** el modelo que responde no figura en la tabla de precios
-- **THEN** el evento `done` incluye `cost_usd: null` y el stream termina con éxito
+- **THEN** el stream termina con éxito y el evento `done` contiene `text` y `prompt_version`, sin campo de coste
+
+#### Scenario: Estimación servida desde el cache
+
+- **WHEN** la petición tipada coincide con una estimación cacheada vigente
+- **THEN** emite `meta` con `cache_hit=true`, un único evento `delta` con la estimación completa y `done` con el mismo `text` y `prompt_version`, sin invocar al proveedor
+
+#### Scenario: Versión en el cierre del stream
+
+- **WHEN** el stream termina con éxito
+- **THEN** el evento `done` informa la versión de la plantilla usada, tanto en generación nueva como en acierto de cache
 
 ### Requirement: Errores controlados durante el streaming
 
-Antes de enviar el primer evento, el servicio DEBE (MUST) responder con la taxonomía HTTP del endpoint JSON: 422 por validación, 503 con `Retry-After` por capacidad agotada y 504, 502 o 500 según la clasificación del fallo del proveedor. Una vez enviado el primer evento, el servicio DEBE (MUST) notificar cualquier fallo mediante un evento `error` con un `code` estable entre `timeout`, `rate_limit`, `upstream`, `capacity` y `config`, un campo `detail` genérico y el `request_id` de la petición, y DEBE (MUST) cerrar el stream. El evento `error` NO DEBE (MUST NOT) contener el mensaje original del proveedor, secretos ni fragmentos de la transcripción. La estimación parcial NO DEBE (MUST NOT) presentarse como completa ni almacenarse en el cache.
+Antes de enviar el primer evento, el servicio DEBE (MUST) responder con la taxonomía HTTP del endpoint JSON: 422 por validación, 503 con `Retry-After` por capacidad agotada y 504, 502 o 500 según la clasificación del fallo del proveedor. Una vez enviado el primer evento, el servicio DEBE (MUST) notificar cualquier fallo mediante un evento `error` con un `code` estable entre `timeout`, `rate_limit`, `upstream`, `capacity` y `config`, un campo `detail` genérico y el `request_id` de la petición, y DEBE (MUST) cerrar el stream. El evento `error` NO DEBE (MUST NOT) contener el mensaje original del proveedor, secretos ni fragmentos de `description`. La estimación parcial NO DEBE (MUST NOT) presentarse como completa ni almacenarse en el cache.
 
 #### Scenario: Fallo antes del primer evento
 
@@ -180,42 +204,11 @@ Antes de enviar el primer evento, el servicio DEBE (MUST) responder con la taxon
 #### Scenario: Sin filtración en el evento de error
 
 - **WHEN** se produce un fallo del proveedor durante el streaming
-- **THEN** el campo `detail` del evento `error` no contiene el mensaje original del proveedor, identificadores de organización, secretos ni fragmentos de la petición
+- **THEN** el campo `detail` del evento `error` no contiene el mensaje original del proveedor, identificadores de organización, secretos ni fragmentos de `description`
 
 #### Scenario: Texto parcial no se cachea
 
 - **WHEN** un stream termina con evento `error` después de varios eventos `delta`
 - **THEN** el texto parcial no se almacena y una petición idéntica posterior no se sirve desde el cache
 
-### Requirement: Contexto CAG consultable
 
-El servicio DEBE (MUST) exponer `GET /api/v1/context` sin cuerpo de petición y devolver el system prompt activo y la lista de ejemplos estáticos que alimentan el CAG. La respuesta DEBE incluir la cabecera `X-Request-ID` generada por el servicio. Este endpoint NO DEBE (MUST NOT) invocar al proveedor LLM, consumir el límite de concurrencia, consultar la caché ni incluir claves, transcripciones ni estimaciones de usuarios. El contenido es el mismo que usa el endpoint de estimación, de modo que el system prompt y los ejemplos tienen una única fuente de verdad.
-
-#### Scenario: Consulta del contexto
-
-- **WHEN** se solicita `GET /api/v1/context`
-- **THEN** responde 200 con `system_prompt` y `examples`, cada ejemplo con `meeting_summary` y `estimation`, y con `X-Request-ID`
-
-#### Scenario: Sin efectos sobre el servicio
-
-- **WHEN** se consulta el contexto varias veces
-- **THEN** no se llama al proveedor, no se consume concurrencia, no se consulta la caché y no aparecen secretos en la respuesta
-
-### Requirement: Duración de la estimación
-
-El servicio DEBE (MUST) informar del tiempo total de cada estimación en el campo opcional `duration_ms`, expresado en milisegundos, tanto en la respuesta JSON de `POST /api/v1/estimate` como en el evento `done` de `POST /api/v1/estimate/stream`. El valor DEBE medirse desde el inicio de la petición e incluir la espera de concurrencia y la consulta de caché cuando ocurran. Si no se puede medir, el campo DEBE ser `null` o estar ausente, sin hacer fallar la petición. La adición del campo NO DEBE (MUST NOT) cambiar el contrato de los campos existentes.
-
-#### Scenario: Duración en la respuesta JSON
-
-- **WHEN** una petición válida termina con una estimación, generada o servida desde la caché
-- **THEN** la respuesta incluye `duration_ms` con un valor numérico mayor o igual que cero
-
-#### Scenario: Duración en el streaming
-
-- **WHEN** un stream termina con un evento `done`, tanto en un miss como en un hit de caché
-- **THEN** el evento `done` incluye `duration_ms` con el tiempo medido por el servicio
-
-#### Scenario: Duración no disponible
-
-- **WHEN** el servicio no puede medir la duración
-- **THEN** `duration_ms` es `null` o no aparece, y la estimación se devuelve igualmente con éxito

@@ -11,7 +11,7 @@ from app.services.cache import (
     RedisCache,
     build_cache_key,
     canonical_request,
-    normalize_transcription,
+    normalize_description,
     prompt_fingerprint,
     short_cache_key,
 )
@@ -50,7 +50,7 @@ def _settings(**overrides) -> Settings:
 def _messages(transcription: str) -> list[dict[str, str]]:
     return [
         {"role": "system", "content": "system prompt"},
-        {"role": "user", "content": normalize_transcription(transcription)},
+        {"role": "user", "content": normalize_description(transcription)},
     ]
 
 
@@ -62,17 +62,17 @@ def reset_singleton():
 
 
 def test_normalize_strips_and_collapses_whitespace() -> None:
-    assert normalize_transcription("  Hola   mundo \n nuevo  ") == "Hola mundo nuevo"
+    assert normalize_description("  Hola   mundo \n nuevo  ") == "Hola mundo nuevo"
 
 
 def test_normalize_preserves_case_and_punctuation() -> None:
-    assert normalize_transcription("  ¿Qué Tal?  ¡Bien! ") == "¿Qué Tal? ¡Bien!"
+    assert normalize_description("  ¿Qué Tal?  ¡Bien! ") == "¿Qué Tal? ¡Bien!"
 
 
 def test_normalize_is_idempotent() -> None:
-    once = normalize_transcription("  a   b  ")
+    once = normalize_description("  a   b  ")
 
-    assert normalize_transcription(once) == once
+    assert normalize_description(once) == once
 
 
 def test_in_memory_cache_hit_and_miss() -> None:
@@ -128,8 +128,8 @@ def test_redis_cache_rejects_other_payload_versions() -> None:
 
 
 def test_cache_key_is_deterministic() -> None:
-    first = build_cache_key(_messages("hola mundo"), 4000, 0.0, ["anthropic/model"])
-    second = build_cache_key(_messages("hola mundo"), 4000, 0.0, ["anthropic/model"])
+    first = build_cache_key(_messages("hola mundo"), 4000, 0.0, ["anthropic/model"], "v1")
+    second = build_cache_key(_messages("hola mundo"), 4000, 0.0, ["anthropic/model"], "v1")
 
     assert first == second
     assert first.startswith("estimation:v1:")
@@ -137,19 +137,19 @@ def test_cache_key_is_deterministic() -> None:
 
 def test_cache_key_changes_with_every_input() -> None:
     keys = {
-        build_cache_key(_messages("hola"), 4000, 0.0, ["anthropic/model"]),
-        build_cache_key(_messages("hola"), 2000, 0.0, ["anthropic/model"]),
-        build_cache_key(_messages("hola"), 4000, 1.0, ["anthropic/model"]),
-        build_cache_key(_messages("hola"), 4000, 0.0, ["anthropic/model", "openai/other"]),
-        build_cache_key(_messages("adios"), 4000, 0.0, ["anthropic/model"]),
+        build_cache_key(_messages("hola"), 4000, 0.0, ["anthropic/model"], "v1"),
+        build_cache_key(_messages("hola"), 2000, 0.0, ["anthropic/model"], "v1"),
+        build_cache_key(_messages("hola"), 4000, 1.0, ["anthropic/model"], "v1"),
+        build_cache_key(_messages("hola"), 4000, 0.0, ["anthropic/model", "openai/other"], "v1"),
+        build_cache_key(_messages("adios"), 4000, 0.0, ["anthropic/model"], "v1"),
     }
 
     assert len(keys) == 5
 
 
 def test_whitespace_only_differences_share_a_key() -> None:
-    first = build_cache_key(_messages("  Reunión   de equipo "), 4000, 0.0, ["a/b"])
-    second = build_cache_key(_messages("Reunión de equipo"), 4000, 0.0, ["a/b"])
+    first = build_cache_key(_messages("  Reunión   de equipo "), 4000, 0.0, ["a/b"], "v1")
+    second = build_cache_key(_messages("Reunión de equipo"), 4000, 0.0, ["a/b"], "v1")
 
     assert first == second
 
@@ -158,19 +158,28 @@ def test_canonical_request_and_fingerprint_ignore_only_whitespace() -> None:
     first = _messages("  Reunión   de equipo ")
     second = _messages("Reunión de equipo")
 
-    assert canonical_request(first, 4000, 0.0, ["a/b"]) == canonical_request(
-        second, 4000, 0.0, ["a/b"]
+    assert canonical_request(first, 4000, 0.0, ["a/b"], "v1") == canonical_request(
+        second, 4000, 0.0, ["a/b"], "v1"
     )
-    assert prompt_fingerprint(first) == prompt_fingerprint(second)
-    assert prompt_fingerprint(first)["message_roles"] == ["system", "user"]
-    assert "Reunión de equipo" not in str(prompt_fingerprint(first))
+    assert prompt_fingerprint(first, "v1") == prompt_fingerprint(second, "v1")
+    assert prompt_fingerprint(first, "v1")["message_roles"] == ["system", "user"]
+    assert "Reunión de equipo" not in str(prompt_fingerprint(first, "v1"))
 
 
 def test_different_transcriptions_have_different_keys() -> None:
-    first = build_cache_key(_messages("proyecto A"), 4000, 0.0, ["a/b"])
-    second = build_cache_key(_messages("proyecto B"), 4000, 0.0, ["a/b"])
+    first = build_cache_key(_messages("proyecto A"), 4000, 0.0, ["a/b"], "v1")
+    second = build_cache_key(_messages("proyecto B"), 4000, 0.0, ["a/b"], "v1")
 
     assert first != second
+
+
+def test_prompt_version_changes_the_key_and_the_fingerprint() -> None:
+    messages = _messages("proyecto de prueba")
+
+    assert build_cache_key(messages, 4000, 0.0, ["a/b"], "v1") != build_cache_key(
+        messages, 4000, 0.0, ["a/b"], "v2"
+    )
+    assert prompt_fingerprint(messages, "v1")["prompt_version"] == "v1"
 
 
 def test_short_cache_key_keeps_only_the_digest() -> None:

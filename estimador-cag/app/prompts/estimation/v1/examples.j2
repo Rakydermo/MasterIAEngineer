@@ -1,15 +1,9 @@
-ESTIMATION_EXAMPLES: list[dict] = [
-    {
-        "meeting_summary": (
-            "The client needs an inventory management web platform for a mid-size warehouse "
-            "operation. They want real-time stock tracking, automated reorder alerts when items "
-            "fall below a configurable threshold, a role-based access system (admin, warehouse "
-            "manager, viewer), CSV/Excel import and export of inventory data, and a dashboard "
-            "with key metrics (turnover rate, stock value, low-stock items). They already have "
-            "a PostgreSQL database running in AWS that we should integrate with. No mobile app "
-            "is needed — the warehouse team will use tablets with the web interface."
-        ),
-        "estimation": """\
+<reference_estimations>
+--- EXAMPLE 1 ---
+Meeting Summary:
+The client needs an inventory management web platform for a mid-size warehouse operation. They want real-time stock tracking, automated reorder alerts when items fall below a configurable threshold, a role-based access system (admin, warehouse manager, viewer), CSV/Excel import and export of inventory data, and a dashboard with key metrics (turnover rate, stock value, low-stock items). They already have a PostgreSQL database running in AWS that we should integrate with. No mobile app is needed -- the warehouse team will use tablets with the web interface.
+
+Estimation:
 ## Inventory Management Web Platform
 
 ### Task Breakdown
@@ -42,20 +36,13 @@ ESTIMATION_EXAMPLES: list[dict] = [
 
 ### Estimated Duration
 
-**10 weeks** with a two-person development team.""",
-    },
-    {
-        "meeting_summary": (
-            "A real estate agency wants a high-conversion landing page to capture leads for "
-            "luxury property listings. The page should feature a hero section with a video "
-            "background, a curated property gallery with filtering by price range and location, "
-            "a lead capture form, and client testimonials. All leads must be pushed in real-time "
-            "to their existing HubSpot CRM via the API. The design must be responsive, "
-            "mobile-first, and follow their brand guidelines (they will provide a Figma file). "
-            "They also want basic analytics integration with Google Tag Manager and Meta Pixel "
-            "for ad campaign tracking."
-        ),
-        "estimation": """\
+**10 weeks** with a two-person development team.
+
+--- EXAMPLE 2 ---
+Meeting Summary:
+A real estate agency wants a high-conversion landing page to capture leads for luxury property listings. The page should feature a hero section with a video background, a curated property gallery with filtering by price range and location, a lead capture form, and client testimonials. All leads must be pushed in real-time to their existing HubSpot CRM via the API. The design must be responsive, mobile-first, and follow their brand guidelines (they will provide a Figma file). They also want basic analytics integration with Google Tag Manager and Meta Pixel for ad campaign tracking.
+
+Estimation:
 ## Real Estate Landing Page with CRM Integration
 
 ### Task Breakdown
@@ -86,19 +73,13 @@ ESTIMATION_EXAMPLES: list[dict] = [
 
 ### Estimated Duration
 
-**5 weeks** with a single frontend developer and part-time design support.""",
-    },
-    {
-        "meeting_summary": (
-            "A B2B startup is building a SaaS platform to manage software subscriptions for "
-            "SMEs. Core features include: user registration and company onboarding, a dashboard "
-            "showing all active subscriptions with renewal dates and monthly spend, the ability "
-            "to add/edit/cancel subscriptions, integration with Stripe for payment processing "
-            "and invoice generation, a notification system (email alerts 30/7/1 days before "
-            "renewal), and an admin panel to manage customer accounts. They want a REST API "
-            "with a React frontend. MVP scope — they plan to iterate after launch."
-        ),
-        "estimation": """\
+**5 weeks** with a single frontend developer and part-time design support.
+
+--- EXAMPLE 3 ---
+Meeting Summary:
+A B2B startup is building a SaaS platform to manage software subscriptions for SMEs. Core features include: user registration and company onboarding, a dashboard showing all active subscriptions with renewal dates and monthly spend, the ability to add/edit/cancel subscriptions, integration with Stripe for payment processing and invoice generation, a notification system (email alerts 30/7/1 days before renewal), and an admin panel to manage customer accounts. They want a REST API with a React frontend. MVP scope -- they plan to iterate after launch.
+
+Estimation:
 ## SaaS Subscription Management Platform (MVP)
 
 ### Task Breakdown
@@ -133,18 +114,5 @@ ESTIMATION_EXAMPLES: list[dict] = [
 
 ### Estimated Duration
 
-**12 weeks** with a three-person core development team.""",
-    },
-]
-
-
-def format_examples_for_prompt(examples: list[dict]) -> str:
-    """Format estimation examples into a string suitable for injection into a system prompt."""
-    parts: list[str] = []
-    for i, example in enumerate(examples, start=1):
-        parts.append(
-            f"--- EXAMPLE {i} ---\n"
-            f"Meeting Summary:\n{example['meeting_summary']}\n\n"
-            f"Estimation:\n{example['estimation']}\n"
-        )
-    return "\n".join(parts)
+**12 weeks** with a three-person core development team.
+</reference_estimations>
