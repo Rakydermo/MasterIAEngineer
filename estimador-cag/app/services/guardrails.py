@@ -67,12 +67,11 @@ class ModerationChecker(Protocol):
     def check(self, text: str) -> ModerationSignal: ...
 
 
-def check(text: str) -> ModerationSignal:
-    return ModerationSignal(flagged=False, scores={})
-
-
 class NoneModerationChecker:
     """Default backend: no external call and no API key requirement."""
+
+    def check(self, text: str) -> ModerationSignal:
+        return ModerationSignal(flagged=False, scores={})
 
 
 class OpenAIModerationChecker:

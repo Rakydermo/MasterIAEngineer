@@ -58,7 +58,7 @@ def test_none_backend_never_calls_external_service() -> None:
     checker = build_moderation_checker(_settings())
 
     assert isinstance(checker, NoneModerationChecker)
-    assert check("texto").flagged is False
+    assert checker.check("texto").flagged is False
 
 
 def test_injection_is_reported_but_not_blocked_in_log_only() -> None:
