@@ -3,7 +3,7 @@ import copy
 import pytest
 from pydantic import ValidationError
 
-from app.schemas.estimation import EstimationResult, Phase
+from app.schemas.estimation import OUT_OF_SCOPE_PREFIX, EstimationResult, Phase
 from tests.helpers import VALID_RESULT
 
 
@@ -58,6 +58,48 @@ def test_zero_total_with_costly_phases_is_rejected_without_dividing_by_zero() ->
     payload["total_cost_eur"] = 0
 
     with pytest.raises(ValidationError, match="total_cost_eur"):
+        EstimationResult.model_validate(payload)
+
+
+def test_out_of_scope_result_is_accepted() -> None:
+    payload = {
+        "summary": f"{OUT_OF_SCOPE_PREFIX} Proyecto no relacionado con software",
+        "total_duration_weeks": 0,
+        "total_cost_eur": 0,
+        "confidence_pct": 0,
+        "phases": [],
+    }
+
+    result = EstimationResult.model_validate(payload)
+
+    assert result.phases == []
+    assert result.total_duration_weeks == 0
+
+
+@pytest.mark.parametrize(
+    "path, value",
+    [
+        (("summary",), "Estimación normal sin marcador"),
+        (("confidence_pct",), 10),
+        (("phases",), VALID_RESULT["phases"]),
+        (("total_duration_weeks",), 2),
+        (("total_cost_eur",), 1000),
+    ],
+)
+def test_partial_out_of_scope_marker_is_rejected(path, value) -> None:
+    payload = {
+        "summary": f"{OUT_OF_SCOPE_PREFIX} Proyecto no relacionado con software",
+        "total_duration_weeks": 0,
+        "total_cost_eur": 0,
+        "confidence_pct": 0,
+        "phases": [],
+    }
+    target = payload
+    for key in path[:-1]:
+        target = target[key]
+    target[path[-1]] = value
+
+    with pytest.raises(ValidationError):
         EstimationResult.model_validate(payload)
 
 

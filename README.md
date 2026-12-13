@@ -11,11 +11,12 @@ API FastAPI que convierte una petición tipada (descripción, tipo de proyecto, 
 | `GET /health` | Estado, versión y entorno |
 | `POST /api/v1/estimate` | Estimación JSON con `result` (objeto validado) y `prompt_version` |
 | `POST /api/v1/estimate/stream` | Estimación por SSE sin fragmentos: `meta` → `done` (`result`, `prompt_version`), o `error` tras el primer evento; la validación ocurre antes del primer evento |
-| Prompt versionado | `app/prompts/estimation/v2/*.j2` por defecto (`v1` conservada) + loader con `StrictUndefined`; la versión viaja en respuesta, log y cache |
+| Prompt versionado | `app/prompts/estimation/v3/*.j2` por defecto (`v1` y `v2` conservadas) + loader con `StrictUndefined`; la versión viaja en respuesta, log y cache |
+| Guardrails semánticos | Heurísticas de inyección y PII antes de la cache, moderación externa opcional (`none` por defecto) y validadores de salida; `log_only` por defecto, `enforce` por configuración |
 | Abstracción LLM | `litellm.Router` bajo el alias `estimator`, `response_format=EstimationResult` (sin Instructor ni SDK de proveedor), failover ordenado, timeouts, reintentos y concurrencia acotada; si un despliegue no soporta el esquema, el arranque falla |
 | Cache exacto | Opcional, en Redis o en memoria; clave SHA-256 de mensajes, parámetros, despliegues, versión del prompt y versión del esquema, con payload v4; fail-open |
 | Trazabilidad | `X-Request-ID` en toda respuesta, logs estructurados con huella del prompt y versiones de prompt/esquema, `finish_reason`, ruta de llamada y latencias |
-| Errores | Taxonomía estable: 422, 500, 502 (fallo del proveedor o `invalid_output` tras agotar reintentos de validación), 503 (con `Retry-After`) y 504, sin filtrar mensajes del proveedor ni el resultado rechazado |
+| Errores | Taxonomía estable: 400 (`input_rejected`), 422, 500, 502 (fallo del proveedor o `invalid_output` tras agotar reintentos de validación), 503 (con `Retry-After`) y 504, sin filtrar mensajes del proveedor ni el resultado rechazado |
 | Interfaz web | `streamlit_app.py`: formulario tipado con `st.form`, sin chat ni historial |
 | Arnés de revisión | Skill `review-exercise` para revisar ejercicios semanales contra su enunciado |
 

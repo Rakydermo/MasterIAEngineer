@@ -14,6 +14,7 @@ from frontend.presentation import (
     OUTPUT_FORMATS,
     PROJECT_TYPES,
     error_text,
+    is_out_of_scope_result,
     phase_rows,
     request_payload,
     result_caption,
@@ -74,6 +75,17 @@ def render() -> None:
     result, prompt_version = result_from_response(body)
     if not result:
         st.warning("El servicio devolvió una respuesta sin estimación.")
+        return
+
+    if is_out_of_scope_result(result):
+        st.markdown(summary_text(result))
+        st.caption(
+            "El servicio indicó que el proyecto está fuera de alcance; "
+            "no hay fases que tabular."
+        )
+        st.caption(result_caption(prompt_version))
+        if request_id:
+            st.caption(f"request_id `{request_id}`")
         return
 
     output_format = value_from_label(OUTPUT_FORMATS, output_label)

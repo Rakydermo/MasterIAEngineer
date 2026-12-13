@@ -4,6 +4,7 @@ import threading
 from types import SimpleNamespace
 
 from app.config import get_settings
+from app.prompts.loader import DEFAULT_PROMPT_VERSION
 from app.schemas.stream import DoneEvent
 from app.services import llm_service
 from app.services.cache import InMemoryCache, build_cache_key
@@ -44,7 +45,7 @@ def test_generate_reports_duration_without_storing_it_in_the_cache(monkeypatch) 
         llm_service.MAX_TOKENS,
         llm_service.TEMPERATURE,
         get_settings().configured_models(),
-        "v2",
+        DEFAULT_PROMPT_VERSION,
     )
     entry = cache.get(key)
 
@@ -89,7 +90,7 @@ def test_stream_done_carries_result_and_prompt_version(monkeypatch) -> None:
     done = next(event for event in events if isinstance(event, DoneEvent))
 
     assert done.result.result.model_dump(mode="json") == VALID_RESULT
-    assert done.result.prompt_version == "v2"
+    assert done.result.prompt_version == DEFAULT_PROMPT_VERSION
 
 
 def test_duration_can_be_unavailable_without_failing(monkeypatch) -> None:
@@ -99,5 +100,5 @@ def test_duration_can_be_unavailable_without_failing(monkeypatch) -> None:
     result = llm_service.generate_estimation(REQUEST)
 
     assert result["result"] == VALID_RESULT
-    assert result["prompt_version"] == "v2"
+    assert result["prompt_version"] == DEFAULT_PROMPT_VERSION
     assert result["duration_ms"] is None

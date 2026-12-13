@@ -3,6 +3,7 @@ from enum import StrEnum
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 RESULT_SCHEMA_VERSION = "v1"
+OUT_OF_SCOPE_PREFIX = "Out of scope:"
 
 
 class ProjectType(StrEnum):
@@ -97,8 +98,8 @@ class EstimationResult(BaseModel):
     @field_validator("total_duration_weeks")
     @classmethod
     def total_weeks_are_valid(cls, value: int) -> int:
-        if value < 1:
-            raise ValueError("total_duration_weeks must be at least 1")
+        if value < 0:
+            raise ValueError("total_duration_weeks must be non-negative")
         return value
 
     @field_validator("total_cost_eur")
@@ -117,6 +118,24 @@ class EstimationResult(BaseModel):
 
     @model_validator(mode="after")
     def totals_match_sum_of_phases(self) -> "EstimationResult":
+        marked = self.summary.startswith(OUT_OF_SCOPE_PREFIX)
+        safe_shape = (
+            marked
+            and self.confidence_pct == 0
+            and not self.phases
+            and self.total_duration_weeks == 0
+            and self.total_cost_eur == 0
+        )
+        if safe_shape:
+            return self
+        if (
+            marked
+            or self.confidence_pct == 0
+            or not self.phases
+            or self.total_duration_weeks == 0
+        ):
+            raise ValueError("total_duration_weeks does not match the phases")
+
         weeks = sum(phase.duration_weeks for phase in self.phases)
         if abs(weeks - self.total_duration_weeks) > 1:
             raise ValueError("total_duration_weeks does not match the phases")

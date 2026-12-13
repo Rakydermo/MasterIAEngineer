@@ -23,6 +23,8 @@ OUTPUT_FORMATS = (
     ("narrative", "Narrativa"),
 )
 
+OUT_OF_SCOPE_PREFIX = "Out of scope:"
+
 PHASE_COLUMNS = {
     "Fase": "name",
     "Semanas": "duration_weeks",
@@ -83,3 +85,14 @@ def phase_rows(result: dict[str, Any]) -> list[dict[str, Any]]:
 def summary_text(result: dict[str, Any]) -> str:
     """Return the summary authored by the model, or an empty string."""
     return str(result.get("summary") or "")
+
+
+def is_out_of_scope_result(result: dict[str, Any]) -> bool:
+    """Whether the service returned its explicit safe out-of-scope shape."""
+    return (
+        summary_text(result).startswith(OUT_OF_SCOPE_PREFIX)
+        and result.get("confidence_pct") == 0
+        and not result.get("phases")
+        and result.get("total_duration_weeks") == 0
+        and result.get("total_cost_eur") == 0
+    )

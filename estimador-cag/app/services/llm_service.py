@@ -37,6 +37,17 @@ from app.services.cache import (
     reset_cache_state,
     short_cache_key,
 )
+from app.services.guardrails import (
+    ACTION_ACCEPT,
+    ACTION_REJECT,
+    ACTION_RETRY,
+    ModerationChecker,
+    build_moderation_checker,
+    guardrail_policy_version,
+    log_guardrail_findings,
+    validate_input,
+    validate_output,
+)
 
 litellm.telemetry = False
 litellm.suppress_debug_info = True
@@ -54,6 +65,7 @@ TRUNCATION_FINISH_REASONS = frozenset({"length", "max_tokens"})
 _state_lock = threading.Lock()
 _router: Router | None = None
 _semaphore: threading.BoundedSemaphore | None = None
+_moderation_checker: ModerationChecker | None = None
 _last_attempt: contextvars.ContextVar[dict[str, Any] | None] = contextvars.ContextVar(
     "llm_last_attempt", default=None
 )
@@ -99,6 +111,10 @@ class LLMInvalidOutputError(LLMServiceError):
             # string from our own validators, so it leaks no content.
             locations.append(f"{loc}:{error['type']}" if loc else error["msg"])
         return LLMInvalidOutputError(f"invalid estimation output: {', '.join(locations)}")
+
+
+class LLMInputRejectedError(LLMServiceError):
+    """The description was rejected by a semantic input guardrail."""
 
 
 def _messages_for(
@@ -197,6 +213,43 @@ def _get_semaphore() -> threading.BoundedSemaphore:
     return _semaphore
 
 
+def _get_moderation_checker(settings: Settings) -> ModerationChecker:
+    """Return the process-wide moderation backend, built on first use."""
+    global _moderation_checker
+    if _moderation_checker is None:
+        with _state_lock:
+            if _moderation_checker is None:
+                _moderation_checker = build_moderation_checker(settings)
+    return _moderation_checker
+
+
+def check_input_guardrails(request: EstimationRequest, settings: Settings) -> None:
+    """Evaluate the description before prompt rendering and cache lookup."""
+    verdict = validate_input(
+        request.description, settings, _get_moderation_checker(settings)
+    )
+    decision = (
+        "blocked"
+        if verdict.blocked
+        else ("log_only" if settings.GUARDRAILS_MODE == "log_only" else "accepted")
+    )
+    log_guardrail_findings(verdict.findings, phase="input", decision=decision)
+    if verdict.blocked:
+        raise LLMInputRejectedError("input rejected by semantic guardrail")
+
+
+def check_output_guardrails(result: EstimationResult, settings: Settings):
+    """Evaluate semantic content and log the decision without exposing it."""
+    verdict = validate_output(result, settings)
+    decision = {
+        ACTION_ACCEPT: "accepted",
+        ACTION_RETRY: "retry",
+        ACTION_REJECT: "blocked",
+    }[verdict.action]
+    log_guardrail_findings(verdict.findings, phase="output", decision=decision)
+    return verdict
+
+
 def _attempt_from_litellm(kwargs: Mapping[str, Any]) -> dict[str, Any]:
     """Extract stable route fields from a LiteLLM input callback payload."""
     params = kwargs.get("litellm_params") or {}
@@ -263,11 +316,12 @@ def _is_truncated(reason: str) -> bool:
 
 
 def reset_llm_state() -> None:
-    """Drop the cached Router and semaphore (tests and settings reloads)."""
-    global _router, _semaphore
+    """Drop the cached Router, semaphore and moderation backend (tests and reloads)."""
+    global _router, _semaphore, _moderation_checker
     with _state_lock:
         _router = None
         _semaphore = None
+        _moderation_checker = None
     _last_attempt.set(None)
     _attempts.set([])
     reset_cache_state()
@@ -532,6 +586,7 @@ def generate_estimation(
     _last_attempt.set(None)
     _attempts.set([])
     settings = get_settings()
+    check_input_guardrails(request, settings)
     messages = _messages_for(request, version)
     cache = get_cache()
     cache_key = (
@@ -543,6 +598,7 @@ def generate_estimation(
             version,
             result_schema_version=RESULT_SCHEMA_VERSION,
             response_format="estimation_result",
+            guardrail_policy_version=guardrail_policy_version(settings, version),
         )
         if cache is not None
         else None
@@ -599,6 +655,21 @@ def generate_estimation(
                     provider_ms=round((time.perf_counter() - provider_started) * 1000, 1),
                 )
                 raise
+            verdict = check_output_guardrails(validated, settings)
+            if verdict.action != ACTION_ACCEPT:
+                semantic_exc = LLMInvalidOutputError(
+                    "invalid estimation output: semantic guardrail"
+                )
+                if verdict.action == ACTION_RETRY and attempt + 1 < total_attempts:
+                    _log_invalid_output_retry(semantic_exc, attempt, total_attempts)
+                    continue
+                _log_failure(
+                    semantic_exc,
+                    started,
+                    cache_lookup_ms=cache_lookup_ms,
+                    provider_ms=round((time.perf_counter() - provider_started) * 1000, 1),
+                )
+                raise semantic_exc
             break
     finally:
         semaphore.release()
@@ -647,6 +718,8 @@ def stream_error_code(exc: LLMServiceError) -> ErrorCode:
         return "config"
     if isinstance(exc, LLMInvalidOutputError):
         return "invalid_output"
+    if isinstance(exc, LLMInputRejectedError):
+        return "input_rejected"
     return "upstream"
 
 
@@ -769,6 +842,15 @@ def open_estimation_stream(
                     _log_invalid_output_retry(exc, attempt, total_attempts)
                     continue
                 raise
+            verdict = check_output_guardrails(validated, settings)
+            if verdict.action != ACTION_ACCEPT:
+                semantic_exc = LLMInvalidOutputError(
+                    "invalid estimation output: semantic guardrail"
+                )
+                if verdict.action == ACTION_RETRY and attempt + 1 < total_attempts:
+                    _log_invalid_output_retry(semantic_exc, attempt, total_attempts)
+                    continue
+                raise semantic_exc
             emitted = True
             break
 

@@ -15,6 +15,7 @@ from app.services.cache import (
     prompt_fingerprint,
     short_cache_key,
 )
+from app.services.guardrails import guardrail_policy_version
 
 
 class FakeRedis:
@@ -195,6 +196,31 @@ def test_result_schema_version_changes_the_key() -> None:
 
     assert first != second
     assert first != other_format
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {"GUARDRAILS_MODE": "enforce"},
+        {"GUARDRAILS_CONFIDENCE_MIN_PCT": 50},
+        {"GUARDRAILS_MODERATION_SCORE_THRESHOLD": 0.9},
+        {"GUARDRAILS_MODERATION_BACKEND": "openai", "OPENAI_API_KEY": "test"},
+        {"GUARDRAILS_MODERATION_MODEL": "omni-moderation-v2"},
+    ],
+)
+def test_guardrail_policy_version_changes_the_key(overrides) -> None:
+    messages = _messages("proyecto de prueba")
+    base_version = guardrail_policy_version(_settings(), "v3")
+    changed_version = guardrail_policy_version(_settings(**overrides), "v3")
+
+    base = build_cache_key(
+        messages, 4000, 0.0, ["a/b"], "v3", guardrail_policy_version=base_version
+    )
+    changed = build_cache_key(
+        messages, 4000, 0.0, ["a/b"], "v3", guardrail_policy_version=changed_version
+    )
+
+    assert base != changed
 
 
 def test_short_cache_key_keeps_only_the_digest() -> None:

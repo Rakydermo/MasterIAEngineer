@@ -28,7 +28,7 @@ def test_v1_golden_render() -> None:
 
 
 def test_v2_golden_render() -> None:
-    system, user = loader.render_estimation_prompt(make_request())
+    system, user = loader.render_estimation_prompt(make_request(), version="v2")
 
     assert user == (
         "<project_description>\n" + DESCRIPTION + "\n</project_description>"
@@ -37,6 +37,27 @@ def test_v2_golden_render() -> None:
         hashlib.sha256(system.encode("utf-8")).hexdigest()
         == "1169c39d2d29df29f119c44c1d761d056c4feb02b3e4f3f3fa7c6353d01ac1c2"
     )
+
+
+def test_v3_golden_render() -> None:
+    system, user = loader.render_estimation_prompt(make_request())
+
+    assert user == (
+        "<project_description>\n" + DESCRIPTION + "\n</project_description>"
+    )
+    assert (
+        hashlib.sha256(system.encode("utf-8")).hexdigest()
+        == "cf116e3f5b164ba4dd6f51bab40786c684ec02d9c3e6cd09a378c9fb787e9eaf"
+    )
+
+
+def test_v3_contains_scope_and_safe_example() -> None:
+    system, _ = loader.render_estimation_prompt(make_request(), version="v3")
+
+    assert "Do not use general knowledge to invent" in system
+    assert 'summary": "Out of scope:' in system
+    assert '"total_cost_eur": 0' in system
+    assert "Delimiters reduce risk but do not prevent prompt injection" in system
 
 
 @pytest.mark.parametrize(
@@ -92,7 +113,7 @@ def test_missing_variable_fails_loudly(monkeypatch, tmp_path) -> None:
     monkeypatch.setattr(loader, "PROMPTS_ROOT", tmp_path)
 
     with pytest.raises(UndefinedError):
-        loader.render_estimation_prompt(make_request())
+        loader.render_estimation_prompt(make_request(), version="v2")
 
 
 def test_version_can_be_selected_without_changing_code(monkeypatch, tmp_path) -> None:
@@ -119,4 +140,4 @@ def test_render_is_independent_of_the_working_directory(monkeypatch, tmp_path) -
 
 def test_prompts_package_is_importable() -> None:
     assert prompts.__name__ == "app.prompts"
-    assert loader.DEFAULT_PROMPT_VERSION == "v2"
+    assert loader.DEFAULT_PROMPT_VERSION == "v3"

@@ -11,6 +11,7 @@ from frontend.presentation import (
     OUTPUT_FORMATS,
     PROJECT_TYPES,
     error_text,
+    is_out_of_scope_result,
     phase_rows,
     request_payload,
     result_caption,
@@ -117,6 +118,33 @@ def test_result_caption_and_error_text() -> None:
     assert result_caption(None) == "Versión del prompt no disponible"
     assert error_text("Fallo", "rid-9") == "Fallo (request_id: rid-9)"
     assert error_text("Fallo", None) == "Fallo (request_id: desconocido)"
+
+
+def test_out_of_scope_result_is_detected_without_computing_totals() -> None:
+    safe = {
+        "summary": "Out of scope: descripción no relacionada con software",
+        "total_duration_weeks": 0,
+        "total_cost_eur": 0,
+        "confidence_pct": 0,
+        "phases": [],
+    }
+
+    assert is_out_of_scope_result(safe) is True
+    assert is_out_of_scope_result({**safe, "confidence_pct": 10}) is False
+    assert is_out_of_scope_result(VALID_RESULT) is False
+
+
+def test_estimate_json_400_keeps_the_generic_detail(monkeypatch) -> None:
+    detail = "La descripción no cumple las reglas de contenido del servicio"
+    error = FakeResponse(status_code=400, body={"detail": detail})
+    monkeypatch.setattr(client.httpx, "Client", lambda **_: FakeClient(error, []))
+
+    with pytest.raises(ApiError) as raised:
+        estimate_json(make_payload())
+
+    assert raised.value.status_code == 400
+    assert raised.value.detail == detail
+    assert "ignore previous" not in raised.value.detail.lower()
 
 
 def test_result_from_response_tolerates_a_missing_version() -> None:

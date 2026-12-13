@@ -25,7 +25,7 @@ log = structlog.get_logger()
 
 CACHE_KEY_PREFIX = "estimation:v2"
 # Bumped when the structured-result contract replaced the text response.
-CACHE_PAYLOAD_VERSION = 4
+CACHE_PAYLOAD_VERSION = 5
 
 _WHITESPACE = re.compile(r"\s+")
 
@@ -49,6 +49,14 @@ def normalize_description(text: str) -> str:
     return _WHITESPACE.sub(" ", text).strip()
 
 
+def _default_guardrail_policy_version(prompt_version: str) -> str:
+    """Derive the policy version from current settings when no caller supplies it."""
+    from app.config import get_settings
+    from app.services.guardrails import guardrail_policy_version
+
+    return guardrail_policy_version(get_settings(), prompt_version)
+
+
 def canonical_request(
     messages: list[dict[str, str]],
     max_tokens: int,
@@ -57,6 +65,7 @@ def canonical_request(
     prompt_version: str,
     result_schema_version: str = RESULT_SCHEMA_VERSION,
     response_format: str = "estimation_result",
+    guardrail_policy_version: str | None = None,
 ) -> dict[str, Any]:
     """Return the canonical payload shared by the cache key and the log."""
     return {
@@ -68,6 +77,8 @@ def canonical_request(
         "prompt_version": prompt_version,
         "result_schema_version": result_schema_version,
         "response_format": response_format,
+        "guardrail_policy_version": guardrail_policy_version
+        or _default_guardrail_policy_version(prompt_version),
     }
 
 
@@ -79,12 +90,13 @@ def build_cache_key(
     prompt_version: str,
     result_schema_version: str = RESULT_SCHEMA_VERSION,
     response_format: str = "estimation_result",
+    guardrail_policy_version: str | None = None,
 ) -> str:
     """Derive a deterministic key from everything that shapes the response.
 
     The key covers the exact payload sent to the provider, the ordered
-    deployment list, the prompt version and the result schema version, so two
-    versions or response formats cannot collide.
+    deployment list, the prompt version, the result schema version and the
+    guardrail policy version, so different decisions cannot share an entry.
     """
     raw = json.dumps(
         canonical_request(
@@ -95,6 +107,7 @@ def build_cache_key(
             prompt_version,
             result_schema_version,
             response_format,
+            guardrail_policy_version,
         ),
         sort_keys=True,
         ensure_ascii=False,

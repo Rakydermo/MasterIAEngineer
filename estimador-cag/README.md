@@ -1,8 +1,10 @@
 # Estimador CAG
 
-API FastAPI que recibe una petición tipada con la descripción de un proyecto y devuelve una estimación de software estructurada y validada generada por un LLM. El prompt es un artefacto de software: plantillas Jinja2 versionadas en `app/prompts/estimation/v2/` (versión por defecto; `v1` se conserva), renderizadas por un loader antes de llamar al proveedor. Usa arquitectura CAG (Cache-Augmented Generation): sin base de datos, sin retrieval y sin persistir descripciones; el contexto son ejemplos estáticos incluidos en la plantilla. Opcionalmente cachea las estimaciones ya generadas para servirlas ante una petición idéntica.
+API FastAPI que recibe una petición tipada con la descripción de un proyecto y devuelve una estimación de software estructurada y validada generada por un LLM. El prompt es un artefacto de software: plantillas Jinja2 versionadas en `app/prompts/estimation/v3/` (versión por defecto; `v1` y `v2` se conservan), renderizadas por un loader antes de llamar al proveedor. Usa arquitectura CAG (Cache-Augmented Generation): sin base de datos, sin retrieval y sin persistir descripciones; el contexto son ejemplos estáticos incluidos en la plantilla. Opcionalmente cachea las estimaciones ya generadas para servirlas ante una petición idéntica.
 
 La invocación al proveedor pasa por `litellm.Router` bajo un nombre lógico de modelo (`estimator`), con failover ordenado, tiempo acotado por intento y concurrencia limitada. La salida es estructurada: se pasa `response_format=EstimationResult` al Router y la respuesta se valida con el mismo modelo Pydantic, sin Instructor ni SDK de proveedor. Los límites numéricos y la coherencia de totales se comprueban en validadores locales, no en el esquema enviado al proveedor. Si un despliegue configurado no puede recibir el esquema, el arranque falla con un error explícito en lugar de degradar a texto.
+
+Los guardrails semánticos complementan la validación sintáctica: heurísticas locales de inyección y PII antes de la cache, un backend de moderación opcional y validadores de salida antes de entregar o cachear. Arrancan en `log_only` (solo métricas); `GUARDRAILS_MODE=enforce` aplica las políticas declaradas. Un guardrail de entrada dispara `input_rejected` (400) sin invocar al proveedor; un resultado fuera de alcance se devuelve con resumen prefijado, confianza cero y fases vacías. La versión de esta política forma parte de la clave de cache.
 
 ## Requisitos
 
@@ -52,6 +54,11 @@ El Router se construye al arrancar: si algún despliegue configurado no soporta 
 | `LLM_STRUCTURED_MAX_RETRIES` | no | `1` | Reintentos acotados cuando la respuesta no supera la validación estructurada; repiten la misma petición sin mensajes de corrección. Debe ser `>= 0` |
 | `LLM_MAX_CONCURRENCY` | no | `8` | Llamadas simultáneas al proveedor; al superarlo se responde `503` |
 | `LLM_STREAM_MAX_DURATION_S` | no | `LLM_READ_TIMEOUT_S * (despliegues + reintentos)` | Presupuesto total de una petición en streaming; debe ser `> 0` |
+| `GUARDRAILS_MODE` | no | `log_only` | `log_only` solo emite métricas; `enforce` aplica las políticas declaradas |
+| `GUARDRAILS_MODERATION_BACKEND` | no | `none` | `none` (sin llamada externa) u `openai` (exige `OPENAI_API_KEY`) |
+| `GUARDRAILS_MODERATION_MODEL` | no | `omni-moderation-latest` | Modelo de moderación; su versión forma parte de la clave de cache |
+| `GUARDRAILS_MODERATION_SCORE_THRESHOLD` | no | `0.5` | Umbral de score por categoría, entre `0` y `1` |
+| `GUARDRAILS_CONFIDENCE_MIN_PCT` | no | `30` | Confianza mínima para aceptar una estimación sin marcador de fuera de alcance |
 | `CACHE_ENABLED` | no | `false` | Activa el cache exacto de estimaciones |
 | `CACHE_BACKEND` | no | `redis` | `redis` (compartido entre procesos) o `memory` (local al proceso, sin Redis) |
 | `REDIS_URL` | no | `redis://localhost:6379/0` | Conexión a Redis cuando el cache está activo |
@@ -64,7 +71,7 @@ El Router se construye al arrancar: si algún despliegue configurado no soporta 
 
 ## Prompts versionados
 
-`app/prompts/loader.py` expone `render_estimation_prompt(request, version="v2") -> (system, user)`. Cada versión es un directorio con `system.j2`, `user.j2` y `examples.j2`. El loader usa `StrictUndefined`, `trim_blocks=True` y `lstrip_blocks=True`: una variable ausente provoca un error explícito en lugar de renderizar una cadena vacía. `system.j2` contiene bloques condicionales según `output_format` y `detail_level`, e incluye los ejemplos con `{% include "examples.j2" %}`. La versión `v2` pide los campos del `EstimationResult` (resumen, totales, confianza y fases con supuestos) en lugar de tablas markdown, y es la versión por defecto; `v1` permanece intacta con sus tests golden.
+`app/prompts/loader.py` expone `render_estimation_prompt(request, version="v3") -> (system, user)`. Cada versión es un directorio con `system.j2`, `user.j2` y `examples.j2`. El loader usa `StrictUndefined`, `trim_blocks=True` y `lstrip_blocks=True`: una variable ausente provoca un error explícito en lugar de renderizar una cadena vacía. `system.j2` contiene bloques condicionales según `output_format` y `detail_level`, e incluye los ejemplos con `{% include "examples.j2" %}`. La versión `v2` pide los campos del `EstimationResult`; la versión `v3` añade la sección de contención —solo descripción, ejemplos y tarifas, sin inventar— y el ejemplo de respuesta fuera de alcance. `v3` es la versión por defecto; `v1` y `v2` permanecen intactas con sus tests golden. El texto renderizado no prueba que el modelo obedezca ni que la estimación sea correcta.
 
 Para añadir una versión nueva, copia el directorio, edita las plantillas y cambia la versión por defecto en una sola línea. La versión efectiva viaja en `prompt_version`, en la huella del log y en la clave de cache, así que dos versiones no pueden compartir una respuesta cacheada. Los `.j2` se empaquetan con el servicio y se resuelven desde el paquete, no desde el directorio de trabajo.
 

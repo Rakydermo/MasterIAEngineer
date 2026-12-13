@@ -3,6 +3,7 @@ from types import SimpleNamespace
 from fastapi.testclient import TestClient
 
 from app.main import app
+from app.prompts.loader import DEFAULT_PROMPT_VERSION
 from app.services import llm_service
 from app.services.cache import InMemoryCache
 from tests.helpers import VALID_RESULT, VALID_RESULT_JSON, make_payload
@@ -121,6 +122,6 @@ def test_identical_requests_use_the_cache(monkeypatch) -> None:
 
     assert first.status_code == 200
     assert second.status_code == 200
-    assert first.json() == {"result": VALID_RESULT, "prompt_version": "v2"}
+    assert first.json() == {"result": VALID_RESULT, "prompt_version": DEFAULT_PROMPT_VERSION}
     assert second.json() == first.json()
     assert len(fake.calls) == 1

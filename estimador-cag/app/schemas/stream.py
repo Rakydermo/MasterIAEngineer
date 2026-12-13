@@ -8,7 +8,13 @@ from pydantic import BaseModel
 from app.schemas.estimation import EstimationResult
 
 ErrorCode = Literal[
-    "timeout", "rate_limit", "upstream", "capacity", "config", "invalid_output"
+    "timeout",
+    "rate_limit",
+    "upstream",
+    "capacity",
+    "config",
+    "invalid_output",
+    "input_rejected",
 ]
 
 ERROR_CODES: tuple[ErrorCode, ...] = (
@@ -18,6 +24,7 @@ ERROR_CODES: tuple[ErrorCode, ...] = (
     "capacity",
     "config",
     "invalid_output",
+    "input_rejected",
 )
 
 # Reused by both the HTTP errors and the in-stream error events so the two
@@ -29,6 +36,7 @@ ERROR_DETAILS: dict[ErrorCode, str] = {
     "upstream": "El proveedor del LLM no está disponible",
     "config": "Error de configuración del servicio LLM",
     "invalid_output": "La estimación generada no cumple las reglas de coherencia",
+    "input_rejected": "La descripción no cumple las reglas de contenido del servicio",
 }
 
 

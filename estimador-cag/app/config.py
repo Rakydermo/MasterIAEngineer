@@ -39,6 +39,12 @@ class Settings(BaseSettings):
     # None means "derive from the per-attempt budget"; explicit values must be positive.
     LLM_STREAM_MAX_DURATION_S: float | None = Field(default=None, gt=0)
 
+    GUARDRAILS_MODERATION_BACKEND: Literal["none", "openai"] = "none"
+    GUARDRAILS_MODERATION_MODEL: str = "omni-moderation-latest"
+    GUARDRAILS_MODERATION_SCORE_THRESHOLD: float = Field(default=0.5, ge=0, le=1)
+    GUARDRAILS_MODE: Literal["log_only", "enforce"] = "log_only"
+    GUARDRAILS_CONFIDENCE_MIN_PCT: int = Field(default=30, ge=0, le=100)
+
     CACHE_ENABLED: bool = False
     REDIS_URL: str = "redis://localhost:6379/0"
     CACHE_TTL_S: int = Field(default=86400, gt=0)
@@ -72,6 +78,11 @@ class Settings(BaseSettings):
                     f"{provider.upper()}_API_KEY is required for a model with the "
                     f"'{provider}/' prefix"
                 )
+
+        if self.GUARDRAILS_MODERATION_BACKEND == "openai" and not self.OPENAI_API_KEY:
+            raise ValueError(
+                "OPENAI_API_KEY is required when GUARDRAILS_MODERATION_BACKEND=openai"
+            )
 
         if self.LLM_STREAM_MAX_DURATION_S is None:
             derived = self.LLM_READ_TIMEOUT_S * (len(models) + self.LLM_MAX_RETRIES)

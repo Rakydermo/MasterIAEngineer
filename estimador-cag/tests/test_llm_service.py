@@ -9,6 +9,7 @@ import structlog
 from structlog.testing import capture_logs
 
 from app.config import Settings, get_settings
+from app.prompts.loader import DEFAULT_PROMPT_VERSION
 from app.schemas.estimation import EstimationResult
 from app.services import llm_service
 from app.services.cache import InMemoryCache, build_cache_key
@@ -333,7 +334,7 @@ def test_success_log_carries_consumption_and_cost(monkeypatch) -> None:
     ):
         assert key in completed, key
     assert completed["outcome"] == "success"
-    assert completed["prompt_version"] == "v2"
+    assert completed["prompt_version"] == DEFAULT_PROMPT_VERSION
     assert completed["result_schema_version"] == "v1"
     assert completed["cost_usd"] == pytest.approx(0.00042)
 
@@ -578,7 +579,7 @@ def test_cache_logs_carry_hit_marker_key_and_saved_cost(monkeypatch) -> None:
 
     hit = next(event for event in logs if event["event"] == "estimation_completed")
     assert hit["cache_hit"] is True
-    assert hit["prompt_version"] == "v2"
+    assert hit["prompt_version"] == DEFAULT_PROMPT_VERSION
     assert hit["result_schema_version"] == "v1"
     assert hit["cache_key"]
     assert hit["cost_avoided_usd"] == pytest.approx(0.00042)
@@ -618,7 +619,7 @@ def test_generating_estimation_logs_parameters_and_prompt_fingerprint(monkeypatc
         llm_service._messages_for(REQUEST)[1]["content"]
     )
     assert len(fingerprint["prompt_sha256"]) == 64
-    assert fingerprint["prompt_version"] == "v2"
+    assert fingerprint["prompt_version"] == DEFAULT_PROMPT_VERSION
     assert fingerprint["result_schema_version"] == "v1"
 
 
@@ -665,7 +666,7 @@ def test_finish_reason_is_logged_and_truncation_controls_cache(
         llm_service.MAX_TOKENS,
         llm_service.TEMPERATURE,
         get_settings().configured_models(),
-        "v2",
+        DEFAULT_PROMPT_VERSION,
     )
     assert (cache.get(key) is not None) is complete
 

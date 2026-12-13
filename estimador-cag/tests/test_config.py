@@ -102,3 +102,48 @@ def test_stream_budget_with_fallback_and_retries() -> None:
 def test_non_positive_stream_budget_is_rejected(value: int) -> None:
     with pytest.raises(ValidationError):
         _build(LLM_STREAM_MAX_DURATION_S=value)
+
+
+def test_guardrail_defaults_are_log_only_without_moderation() -> None:
+    settings = _build()
+
+    assert settings.GUARDRAILS_MODERATION_BACKEND == "none"
+    assert settings.GUARDRAILS_MODE == "log_only"
+    assert settings.GUARDRAILS_MODERATION_MODEL == "omni-moderation-latest"
+    assert settings.GUARDRAILS_MODERATION_SCORE_THRESHOLD == 0.5
+    assert settings.GUARDRAILS_CONFIDENCE_MIN_PCT == 30
+
+
+def test_openai_moderation_backend_requires_key() -> None:
+    with pytest.raises(ValidationError):
+        _build(GUARDRAILS_MODERATION_BACKEND="openai", OPENAI_API_KEY=None)
+
+
+def test_openai_moderation_backend_with_key_is_accepted() -> None:
+    settings = _build(GUARDRAILS_MODERATION_BACKEND="openai", OPENAI_API_KEY="test")
+
+    assert settings.GUARDRAILS_MODERATION_BACKEND == "openai"
+
+
+@pytest.mark.parametrize("backend", ["azure", ""])
+def test_invalid_moderation_backend_is_rejected(backend: str) -> None:
+    with pytest.raises(ValidationError):
+        _build(GUARDRAILS_MODERATION_BACKEND=backend)
+
+
+@pytest.mark.parametrize("mode", ["block", ""])
+def test_invalid_guardrail_mode_is_rejected(mode: str) -> None:
+    with pytest.raises(ValidationError):
+        _build(GUARDRAILS_MODE=mode)
+
+
+@pytest.mark.parametrize("value", [-1, 101])
+def test_confidence_threshold_out_of_range_is_rejected(value: int) -> None:
+    with pytest.raises(ValidationError):
+        _build(GUARDRAILS_CONFIDENCE_MIN_PCT=value)
+
+
+@pytest.mark.parametrize("value", [-0.1, 1.1])
+def test_moderation_score_threshold_out_of_range_is_rejected(value: float) -> None:
+    with pytest.raises(ValidationError):
+        _build(GUARDRAILS_MODERATION_SCORE_THRESHOLD=value)

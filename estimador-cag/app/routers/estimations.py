@@ -21,11 +21,13 @@ from app.schemas.stream import (
     StreamMeta,
 )
 from app.services.cache import Cache, build_cache_key, get_cache
+from app.services.guardrails import guardrail_policy_version
 from app.services.llm_service import (
     MAX_TOKENS,
     TEMPERATURE,
     LLMCapacityError,
     LLMConfigError,
+    LLMInputRejectedError,
     LLMInvalidOutputError,
     LLMRateLimitError,
     LLMServiceError,
@@ -37,6 +39,7 @@ from app.services.llm_service import (
     _messages_for,
     _route_fields,
     _translate_error,
+    check_input_guardrails,
     generate_estimation,
     open_estimation_stream,
 )
@@ -54,6 +57,7 @@ STATUS_BY_CODE: dict[ErrorCode, int] = {
     "upstream": 502,
     "config": 500,
     "invalid_output": 502,
+    "input_rejected": 400,
 }
 RETRY_CODES = ("rate_limit", "capacity")
 
@@ -69,6 +73,8 @@ def _error_code(exc: LLMServiceError) -> ErrorCode | None:
         return "config"
     if isinstance(exc, LLMInvalidOutputError):
         return "invalid_output"
+    if isinstance(exc, LLMInputRejectedError):
+        return "input_rejected"
     if isinstance(exc, LLMUpstreamError):
         return "upstream"
     return None
@@ -141,6 +147,10 @@ def stream_preflight(request: EstimationRequest) -> StreamPreflight:
     request_id = structlog.contextvars.get_contextvars().get("request_id", "unknown")
     started = time.perf_counter()
     settings = get_settings()
+    try:
+        check_input_guardrails(request, settings)
+    except LLMServiceError as exc:
+        raise _http_error(exc) from exc
     messages = _messages_for(request)
     cache = get_cache()
     cache_key = (
@@ -150,6 +160,9 @@ def stream_preflight(request: EstimationRequest) -> StreamPreflight:
             TEMPERATURE,
             settings.configured_models(),
             DEFAULT_PROMPT_VERSION,
+            guardrail_policy_version=guardrail_policy_version(
+                settings, DEFAULT_PROMPT_VERSION
+            ),
         )
         if cache is not None
         else None

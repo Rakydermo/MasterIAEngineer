@@ -10,6 +10,7 @@ from structlog.testing import capture_logs
 
 from app.config import Settings, get_settings
 from app.main import app
+from app.prompts.loader import DEFAULT_PROMPT_VERSION
 from app.schemas.stream import ERROR_DETAILS, DoneEvent
 from app.services import llm_service
 from app.services.cache import InMemoryCache, build_cache_key
@@ -103,7 +104,7 @@ def cache_key_for(settings, messages=MESSAGES) -> str:
         llm_service.MAX_TOKENS,
         llm_service.TEMPERATURE,
         settings.configured_models(),
-        "v2",
+        DEFAULT_PROMPT_VERSION,
     )
 
 
@@ -136,7 +137,7 @@ def test_done_event_exposes_only_result_and_prompt_version(monkeypatch) -> None:
 
     assert done.result.model_dump(mode="json") == {
         "result": VALID_RESULT,
-        "prompt_version": "v2",
+        "prompt_version": DEFAULT_PROMPT_VERSION,
     }
     assert not any(not isinstance(event, DoneEvent) for event in events)
 
@@ -146,7 +147,7 @@ def test_done_event_is_independent_of_cost(monkeypatch) -> None:
     events, _ = collect(monkeypatch, ChunkRouter([make_chunk(VALID_RESULT_JSON, usage=usage)]))
     done = next(event for event in events if isinstance(event, DoneEvent))
 
-    assert done.result.prompt_version == "v2"
+    assert done.result.prompt_version == DEFAULT_PROMPT_VERSION
     assert "cost" not in done.result.model_dump()
 
 
@@ -344,7 +345,7 @@ def test_stream_returns_meta_and_done_in_order(monkeypatch) -> None:
     assert json.loads(events[0]["data"]) == {"cache_hit": False}
     assert json.loads(events[1]["data"]) == {
         "result": VALID_RESULT,
-        "prompt_version": "v2",
+        "prompt_version": DEFAULT_PROMPT_VERSION,
     }
     assert "id:" not in response.text and "retry:" not in response.text
     assert semaphore.acquire(blocking=False) is True
@@ -426,7 +427,7 @@ def test_stream_logs_parameters_and_prompt_fingerprint(monkeypatch) -> None:
     assert started["max_tokens"] == 4000
     assert started["temperature"] == 0.0
     assert started["prompt"]["message_roles"] == ["system", "user"]
-    assert started["prompt"]["prompt_version"] == "v2"
+    assert started["prompt"]["prompt_version"] == DEFAULT_PROMPT_VERSION
     assert started["prompt"]["result_schema_version"] == "v1"
 
 
