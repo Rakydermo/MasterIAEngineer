@@ -1,0 +1,175 @@
+# Spec Delta
+
+## ADDED Requirements
+
+### Requirement: Resultado estructurado validado
+
+El servicio DEBE (MUST) devolver como dato de la estimación un objeto con `summary`, `total_duration_weeks`, `total_cost_eur`, `confidence_pct` y una lista `phases`; cada fase DEBE (MUST) contener `name`, `duration_weeks`, `cost_eur`, `confidence_pct` y `assumptions`. Todos los campos DEBEN (MUST) respetar el tipo declarado, los valores numéricos DEBEN (MUST) estar en rangos válidos y el objeto NO DEBE (MUST NOT) admitir campos adicionales. El servicio DEBE (MUST) tratar como estimación inválida un resultado cuyos totales difieran de la suma de fases en más de una semana o en más de un 5 % del coste total, y NO DEBE (MUST NOT) devolverlo como estimación válida ni almacenarlo en el cache.
+
+#### Scenario: Resultado coherente
+
+- **WHEN** el modelo devuelve fases cuyas semanas y costes coinciden con los totales dentro de la tolerancia declarada
+- **THEN** el servicio devuelve el objeto estructurado completo con sus fases y totales
+
+#### Scenario: Campos obligatorios sin adicionales
+
+- **WHEN** falta cualquier campo obligatorio del resultado o de una fase, o aparece un campo no declarado
+- **THEN** el servicio no devuelve la estimación como válida y termina con el error controlado correspondiente
+
+#### Scenario: Totales incoherentes
+
+- **WHEN** la suma de semanas de las fases difiere de `total_duration_weeks` en más de una semana, o la suma de costes difiere de `total_cost_eur` en más de un 5 %
+- **THEN** el servicio no devuelve la estimación como válida, no la almacena en el cache y agota solo el número acotado de intentos configurados
+
+#### Scenario: Coste total cero
+
+- **WHEN** `total_cost_eur` es cero y alguna fase declara un coste distinto de cero
+- **THEN** el resultado se considera incoherente sin realizar una división por cero y termina con el error controlado correspondiente
+
+#### Scenario: Rangos válidos
+
+- **WHEN** una fase declara semanas, coste o confianza fuera de rango
+- **THEN** el resultado se considera inválido y no se devuelve como estimación válida
+
+## MODIFIED Requirements
+
+### Requirement: Estimación desde petición tipada
+
+El servicio DEBE (MUST) aceptar `POST /api/v1/estimate` con un cuerpo JSON que contenga `description` (entre 20 y 2000 caracteres, con al menos un carácter no blanco), `project_type`, `detail_level` y `output_format`, siendo los tres últimos valores de listas cerradas, y DEBE (MUST) responder 200 con `{"result": {...}, "prompt_version": "..."}`, donde `result` cumple el requisito «Resultado estructurado validado». La respuesta NO DEBE (MUST NOT) incluir el texto markdown anterior, campos de proveedor, modelo, uso de tokens, coste, estado de cache ni duración.
+
+#### Scenario: Petición tipada válida
+
+- **WHEN** se envían los cuatro campos con valores válidos
+- **THEN** responde 200 con `result` y `prompt_version`, y el resultado se ha generado con la plantilla de esa versión
+
+#### Scenario: Descripción demasiado corta
+
+- **WHEN** `description` tiene menos de 20 caracteres
+- **THEN** responde 422 y no se invoca al proveedor
+
+#### Scenario: Descripción demasiado larga
+
+- **WHEN** `description` supera los 2000 caracteres
+- **THEN** responde 422 indicando el límite y no se invoca al proveedor
+
+#### Scenario: Descripción solo en blanco
+
+- **WHEN** `description` contiene únicamente espacios en blanco
+- **THEN** responde 422 y no se invoca al proveedor
+
+#### Scenario: Valor de enum desconocido
+
+- **WHEN** cualquiera de `project_type`, `detail_level` u `output_format` no pertenece a su lista cerrada
+- **THEN** responde 422 y no se invoca al proveedor
+
+#### Scenario: Campo ausente
+
+- **WHEN** falta alguno de los cuatro campos
+- **THEN** responde 422 y no se invoca al proveedor
+
+### Requirement: Error controlado del LLM
+
+Si la llamada al proveedor falla o el resultado obtenido no supera la validación estructurada, el servicio DEBE (MUST) responder con un código que distinga la causa, con un mensaje estable que no exponga el mensaje original del proveedor, secretos, el contenido generado ni detalles de la petición, y DEBE registrar el fallo completo con proveedor y modelo. El proveedor y modelo registrados DEBEN (MUST) ser los del despliegue que realmente falló, incluso cuando se agotó el principal y el error provino del de respaldo. La respuesta DEBE (MUST) incluir el identificador de petición para poder cruzar el error con el log.
+
+#### Scenario: Tiempo de espera agotado
+
+- **WHEN** el proveedor no responde dentro del presupuesto de tiempo configurado
+- **THEN** responde 504 con un mensaje genérico y registra el timeout con proveedor y modelo
+
+#### Scenario: Proveedor saturado
+
+- **WHEN** el proveedor responde 429 tras agotar los intentos permitidos
+- **THEN** responde 503 con la cabecera `Retry-After` y registra la saturación
+
+#### Scenario: Fallo del proveedor
+
+- **WHEN** el proveedor responde 5xx o falla la conexión tras agotar los intentos permitidos
+- **THEN** responde 502 con un mensaje genérico y registra el error con el proveedor y modelo que fallaron
+
+#### Scenario: Error de configuración o credenciales
+
+- **WHEN** el proveedor rechaza las credenciales o la configuración es inválida
+- **THEN** responde 500 con un mensaje genérico y registra el error completo sin exponer la clave
+
+#### Scenario: Sin filtración del mensaje del proveedor
+
+- **WHEN** se produce cualquier fallo del proveedor
+- **THEN** el campo `detail` de la respuesta no contiene el texto original del proveedor, identificadores de organización, fragmentos de la petición ni el contenido de la estimación rechazada
+
+#### Scenario: Fallo del despliegue de respaldo
+
+- **WHEN** el despliegue principal se agota y el error final proviene del despliegue de respaldo
+- **THEN** la respuesta mantiene la taxonomía de error correspondiente y el log identifica al proveedor y modelo del respaldo como origen del fallo
+
+#### Scenario: Salida estructurada inválida
+
+- **WHEN** el resultado no supera la validación de campos, rangos o coherencia de totales tras agotar los intentos acotados
+- **THEN** responde 502 con un mensaje genérico, sin incluir el resultado rechazado, y registra el motivo de validación en el log
+
+### Requirement: Estimación en streaming por SSE
+
+El servicio DEBE (MUST) aceptar `POST /api/v1/estimate/stream` con el mismo cuerpo tipado y las mismas reglas de validación que `POST /api/v1/estimate`, y DEBE (MUST) responder `Content-Type: text/event-stream` cuando la petición sea válida. La respuesta DEBE (MUST) emitir, en orden, un evento `meta` con el estado de cache y un evento `done` final con `result` y `prompt_version`. La respuesta NO DEBE (MUST NOT) emitir eventos `delta`: el resultado estructurado se valida íntegramente antes del primer evento y no existe progreso parcial presentable. Los eventos NO DEBEN (MUST NOT) incluir los campos SSE `id` ni `retry`. Toda respuesta DEBE (MUST) incluir la cabecera `X-Request-ID` generada por el servicio.
+
+#### Scenario: Flujo completo de streaming
+
+- **WHEN** se envía una petición tipada válida al endpoint de streaming
+- **THEN** responde 200 con `Content-Type: text/event-stream`, emite `meta` antes que `done`, no emite `delta` y cierra con un evento `done` que contiene `result` y `prompt_version`
+
+#### Scenario: Transcripción inválida
+
+- **WHEN** falta un campo, `description` está fuera de longitud o un enum no es válido
+- **THEN** responde 422 antes de iniciar el stream, incluye `X-Request-ID` y no llama al proveedor
+
+#### Scenario: Coste no disponible en streaming
+
+- **WHEN** el modelo que responde no figura en la tabla de precios
+- **THEN** el stream termina con éxito y el evento `done` contiene `result` y `prompt_version`, sin campo de coste en el contrato
+
+#### Scenario: Estimación servida desde el cache
+
+- **WHEN** la petición tipada coincide con una estimación cacheada vigente
+- **THEN** emite `meta` con `cache_hit=true` y `done` con el mismo `result` y `prompt_version`, sin invocar al proveedor ni emitir `delta`
+
+#### Scenario: Versión en el cierre del stream
+
+- **WHEN** el stream termina con éxito
+- **THEN** el evento `done` informa la versión de la plantilla usada, tanto en generación nueva como en acierto de cache
+
+### Requirement: Errores controlados durante el streaming
+
+Antes de enviar el primer evento, el servicio DEBE (MUST) responder con la taxonomía HTTP del endpoint JSON: 422 por validación, 503 con `Retry-After` por capacidad agotada y 504, 502, 500 según la clasificación del fallo del proveedor o de la validación de la salida. Una vez enviado el primer evento, el servicio DEBE (MUST) notificar cualquier fallo mediante un evento `error` con un `code` estable entre `timeout`, `rate_limit`, `upstream`, `capacity`, `config` e `invalid_output`, un campo `detail` genérico y el `request_id` de la petición, y DEBE (MUST) cerrar el stream. El evento `error` NO DEBE (MUST NOT) contener el mensaje original del proveedor, secretos, fragmentos de `description` ni el resultado rechazado. El resultado validado NO DEBE (MUST NOT) almacenarse en el cache cuando el stream termina con error.
+
+#### Scenario: Fallo antes del primer evento
+
+- **WHEN** el proveedor falla antes de que se envíe el primer evento
+- **THEN** la respuesta usa el código HTTP estable correspondiente (504 por tiempo agotado, 502 por fallo del proveedor, 500 por configuración), incluye `X-Request-ID` y registra el detalle completo en el log
+
+#### Scenario: Capacidad agotada antes del primer evento
+
+- **WHEN** el límite de concurrencia está agotado al iniciar una petición de streaming
+- **THEN** responde 503 con `Retry-After` y `X-Request-ID`, sin abrir el stream ni invocar al proveedor
+
+#### Scenario: Salida inválida antes del primer evento
+
+- **WHEN** el resultado no supera la validación estructurada tras agotar los intentos acotados
+- **THEN** responde 502 con un mensaje genérico que no incluye el resultado rechazado, incluye `X-Request-ID` y no abre el stream
+
+#### Scenario: Fallo después del primer evento
+
+- **WHEN** el proveedor falla después de haberse entregado al menos un evento
+- **THEN** el servicio emite un evento `error` con `code`, `detail` genérico y `request_id`, cierra el stream y no envía evento `done`
+
+#### Scenario: Sin filtración en el evento de error
+
+- **WHEN** se produce un fallo del proveedor durante el streaming
+- **THEN** el campo `detail` del evento `error` no contiene el mensaje original del proveedor, identificadores de organización, secretos ni fragmentos de `description`
+
+#### Scenario: Texto parcial no se cachea
+
+- **WHEN** un stream termina con evento `error` después de haberse entregado el evento `meta`
+- **THEN** no se almacena ningún resultado y una petición idéntica posterior no se sirve desde el cache
+
+#### Scenario: Resultado rechazado no se cachea
+
+- **WHEN** un stream termina con error por validación
+- **THEN** el resultado rechazado no se almacena y una petición idéntica posterior vuelve a invocar al proveedor
