@@ -35,6 +35,7 @@ _WHITESPACE = re.compile(r"\s+")
 
 _cache_lock = threading.Lock()
 _cache: Cache | None = None
+_cache_init_failed = False
 
 
 class Cache(Protocol):

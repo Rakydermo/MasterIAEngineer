@@ -122,12 +122,12 @@ Cuando el servicio devuelve un resultado marcado como fuera de alcance, la inter
 
 ### Requirement: Rechazo de entrada visible
 
-Cuando el servicio responde 400 con `input_rejected`, la interfaz DEBE (MUST) mostrar un mensaje genérico y el `request_id` disponible, NO DEBE (MUST NOT) presentar una estimación ni reenviar automáticamente la petición, y NO DEBE (MUST NOT) mostrar el patrón detectado, los scores ni fragmentos de la descripción.
+Cuando el servicio responde 400 con `input_rejected`, la interfaz DEBE (MUST) mostrar el `detail` devuelto —texto genérico con las categorías `category=<categoría>` que bloquearon— y el `request_id` disponible, NO DEBE (MUST NOT) presentar una estimación ni reenviar automáticamente la petición, y NO DEBE (MUST NOT) mostrar el valor detectado, el patrón, los scores ni fragmentos de la descripción.
 
 #### Scenario: Rechazo mostrado
 
 - **WHEN** el servicio responde 400 con `input_rejected`
-- **THEN** la interfaz muestra el detalle genérico y el identificador de petición, y no muestra ninguna estimación
+- **THEN** la interfaz muestra el detalle con las categorías devueltas y el identificador de petición, y no muestra ninguna estimación
 
 #### Scenario: Sin reenvío automático
 
@@ -137,4 +137,4 @@ Cuando el servicio responde 400 con `input_rejected`, la interfaz DEBE (MUST) mo
 #### Scenario: Sin filtración en pantalla
 
 - **WHEN** el rechazo se origina en un patrón de inyección o en datos personales detectados
-- **THEN** la interfaz no muestra el patrón, los scores ni fragmentos de la descripción rechazada
+- **THEN** la interfaz no muestra el valor detectado, el patrón, los scores ni fragmentos de la descripción rechazada

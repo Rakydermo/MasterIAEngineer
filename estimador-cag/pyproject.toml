@@ -16,7 +16,6 @@ dependencies = [
     "redis>=8.2.0",
     "jinja2>=3.1.6",
     "redisvl>=0.35.0",
-    "headroom-ai>=0.46.0",
 ]
 
 [dependency-groups]

@@ -1,4 +1,7 @@
 import json
+import subprocess
+import sys
+from pathlib import Path
 
 import pytest
 import structlog
@@ -297,6 +300,27 @@ def test_get_cache_returns_none_when_disabled(monkeypatch) -> None:
     )
 
     assert cache_module.get_cache() is None
+
+
+def test_get_cache_works_on_fresh_process() -> None:
+    """No ``reset_cache_state()`` first: module globals must be import-safe."""
+    code = (
+        "from app.config import Settings;"
+        "from app.services import cache as c;"
+        "c.get_settings = lambda: Settings(_env_file=None, "
+        "LLM_MODEL='anthropic/claude-haiku-4-5', ANTHROPIC_API_KEY='test', "
+        "CACHE_ENABLED=True, CACHE_BACKEND='memory');"
+        "assert c.get_cache() is not None"
+    )
+    project_root = Path(__file__).resolve().parents[1]
+    result = subprocess.run(
+        [sys.executable, "-c", code],
+        cwd=project_root,
+        capture_output=True,
+        text=True,
+    )
+
+    assert result.returncode == 0, result.stderr
 
 
 def test_get_cache_is_a_singleton_in_memory(monkeypatch) -> None:
