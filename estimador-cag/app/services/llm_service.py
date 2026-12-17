@@ -21,13 +21,13 @@ from app.schemas.estimation import (
     EstimationTotalsError,
 )
 from app.schemas.stream import (
-    ERROR_DETAILS,
     DoneEvent,
     ErrorCode,
     ErrorEvent,
     StreamDone,
     StreamError,
     StreamEvent,
+    error_detail,
 )
 from app.services.cache import (
     Cache,
@@ -155,6 +155,10 @@ class LLMInvalidOutputError(LLMServiceError):
 class LLMInputRejectedError(LLMServiceError):
     """The description was rejected by a semantic input guardrail."""
 
+    def __init__(self, message: str, *, categories: tuple[str, ...] = ()) -> None:
+        super().__init__(message)
+        self.categories = categories
+
 
 def _messages_for(
     request: EstimationRequest, version: str = DEFAULT_PROMPT_VERSION
@@ -274,7 +278,10 @@ def check_input_guardrails(request: EstimationRequest, settings: Settings) -> No
     )
     log_guardrail_findings(verdict.findings, phase="input", decision=decision)
     if verdict.blocked:
-        raise LLMInputRejectedError("input rejected by semantic guardrail")
+        raise LLMInputRejectedError(
+            "input rejected by semantic guardrail",
+            categories=verdict.blocking_categories,
+        )
 
 
 def check_output_guardrails(result: EstimationResult, settings: Settings):
@@ -767,6 +774,12 @@ def generate_estimation(
     return result
 
 
+def error_detail_for(exc: LLMServiceError, code: ErrorCode) -> str:
+    """Expose guardrail categories in the detail, never the rejected content."""
+    categories = exc.categories if isinstance(exc, LLMInputRejectedError) else ()
+    return error_detail(code, categories=categories)
+
+
 def stream_error_code(exc: LLMServiceError) -> ErrorCode:
     """Map a normalized failure to the stable vocabulary used by SSE events."""
     if isinstance(exc, LLMTimeoutError):
@@ -973,7 +986,11 @@ def open_estimation_stream(
             raise
         code = stream_error_code(exc)
         yield ErrorEvent(
-            StreamError(code=code, detail=ERROR_DETAILS[code], request_id=request_id)
+            StreamError(
+                code=code,
+                detail=error_detail_for(exc, code),
+                request_id=request_id,
+            )
         )
     except Exception as exc:
         translated = _translate_error(exc)
@@ -987,7 +1004,11 @@ def open_estimation_stream(
             raise translated from exc
         code = stream_error_code(translated)
         yield ErrorEvent(
-            StreamError(code=code, detail=ERROR_DETAILS[code], request_id=request_id)
+            StreamError(
+                code=code,
+                detail=error_detail_for(translated, code),
+                request_id=request_id,
+            )
         )
     finally:
         semaphore.release()

@@ -138,6 +138,15 @@ class InputVerdict:
     blocked: bool
     findings: tuple[Finding, ...]
 
+    @property
+    def blocking_categories(self) -> tuple[str, ...]:
+        """Stable categories that caused the block, safe to expose to the client."""
+        return tuple(
+            finding.category
+            for finding in self.findings
+            if finding.policy == POLICY_EXCEPTION
+        )
+
 
 @dataclass(frozen=True)
 class OutputVerdict:

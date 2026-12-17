@@ -7,7 +7,7 @@ from fastapi.middleware.cors import CORSMiddleware
 
 from app.config import get_settings
 from app.middleware import RequestIDMiddleware
-from app.routers import estimations
+from app.routers import estimations, headroom
 from app.services import llm_service
 
 

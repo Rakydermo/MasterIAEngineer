@@ -43,6 +43,15 @@ ERROR_DETAILS: dict[ErrorCode, str] = {
 }
 
 
+def error_detail(code: ErrorCode, *, categories: tuple[str, ...] = ()) -> str:
+    """Build the client-facing detail. Categories are safe; content is not."""
+    detail = ERROR_DETAILS[code]
+    if code == "input_rejected" and categories:
+        suffix = ", ".join(f"category={category}" for category in sorted(set(categories)))
+        detail = f"{detail} ({suffix})"
+    return detail
+
+
 class StreamMeta(BaseModel):
     """First event: tells the client whether the stream comes from the cache."""
 

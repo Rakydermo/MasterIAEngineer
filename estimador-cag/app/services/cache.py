@@ -458,14 +458,14 @@ def _build_semantic_cache(settings: Settings, client: redis.Redis) -> Any:
 
 
 def get_cache() -> Cache | None:
-    """Return the process-wide cache, or ``None`` when the cache is disabled."""
-    global _cache
+    """Return the process-wide cache, or ``None`` when the cache is unavailable."""
+    global _cache, _cache_init_failed
     settings = get_settings()
-    if not settings.CACHE_ENABLED:
+    if not settings.CACHE_ENABLED or _cache_init_failed:
         return None
     if _cache is None:
         with _cache_lock:
-            if _cache is None:
+            if _cache is None and not _cache_init_failed:
                 if settings.CACHE_BACKEND == "memory":
                     _cache = InMemoryCache(settings.CACHE_TTL_S)
                 else:
@@ -474,14 +474,22 @@ def get_cache() -> Cache | None:
                         client.ping()
                     except Exception as exc:
                         log.warning("cache_unavailable", operation="ping", error=str(exc))
-                    _cache = RedisCache(
-                        _build_semantic_cache(settings, client), settings.CACHE_TTL_S
-                    )
+                    try:
+                        _cache = RedisCache(
+                            _build_semantic_cache(settings, client), settings.CACHE_TTL_S
+                        )
+                    except Exception as exc:
+                        # A bad key or an unreachable provider must not fail the request.
+                        # Disable the cache for this process instead of retrying per call.
+                        _warn_unavailable("init", exc)
+                        _cache_init_failed = True
+                        return None
     return _cache
 
 
 def reset_cache_state() -> None:
     """Drop the cached client (tests and settings reloads)."""
-    global _cache
+    global _cache, _cache_init_failed
     with _cache_lock:
         _cache = None
+        _cache_init_failed = False

@@ -5,7 +5,11 @@ from app.config import Settings, split_model_id
 
 
 def _build(**overrides) -> Settings:
-    values = {"LLM_MODEL": "anthropic/claude-haiku-4-5", "ANTHROPIC_API_KEY": "test"}
+    values = {
+        "LLM_MODEL": "anthropic/claude-haiku-4-5",
+        "ANTHROPIC_API_KEY": "test",
+        "LLM_STREAM_MAX_DURATION_S": None,
+    }
     values.update(overrides)
     return Settings(_env_file=None, **values)
 

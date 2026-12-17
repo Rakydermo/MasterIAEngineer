@@ -359,6 +359,32 @@ def test_get_cache_warns_when_redis_is_unreachable(monkeypatch) -> None:
     )
 
 
+def test_get_cache_fails_open_when_vectorizer_cannot_be_built(monkeypatch) -> None:
+    attempts: list[int] = []
+
+    def fail(settings, client):
+        attempts.append(1)
+        raise ValueError("Failed to validate embed method: AuthenticationError")
+
+    monkeypatch.setattr(
+        cache_module, "get_settings", lambda: _settings(CACHE_BACKEND="redis")
+    )
+    monkeypatch.setattr(cache_module, "_build_redis_client", lambda settings: FakeRedis())
+    monkeypatch.setattr(cache_module, "_build_semantic_cache", fail)
+
+    with capture_logs(processors=(structlog.contextvars.merge_contextvars,)) as logs:
+        assert cache_module.get_cache() is None
+        assert cache_module.get_cache() is None
+
+    assert len(attempts) == 1
+    assert any(
+        event["event"] == "cache_unavailable"
+        and event["operation"] == "init"
+        and event["error_type"] == "ValueError"
+        for event in logs
+    )
+
+
 def test_legacy_helpers_remain_stable() -> None:
     assert normalize_description("  Hola   mundo ") == "Hola mundo"
     assert build_cache_key([], 4000, 0.0, ["a/b"], "v1").startswith("estimation:v2:")

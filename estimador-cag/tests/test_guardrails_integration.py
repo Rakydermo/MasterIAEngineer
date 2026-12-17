@@ -105,9 +105,56 @@ def test_input_rejection_returns_400_without_leaking_content(
         response = client.post(path, json=make_payload(description=description))
 
     assert response.status_code == 400
-    assert response.json()["detail"] == ERROR_DETAILS["input_rejected"]
+    detail = response.json()["detail"]
+    assert detail.startswith(ERROR_DETAILS["input_rejected"])
+    assert "category=prompt_injection" in detail
     assert response.headers.get("x-request-id")
     assert "ignore previous" not in response.text.lower()
+    assert router.calls == []
+    assert cache._entries == {}
+
+
+@pytest.mark.parametrize(
+    ("description", "category", "secret"),
+    [
+        (
+            "Plataforma web SaaS para gestionar el inventario de almacenes con control "
+            "de stock en tiempo real alertas automaticas de reposicion lectura de "
+            "codigos de barras mediante camara o escaner y panel de metricas logisticas "
+            "disenada para pymes con suscripcion mensual pagadera mediante "
+            "transferencia al IBAN ES9121000418450200051332",
+            "pii:iban",
+            "ES9121000418450200051332",
+        ),
+        (
+            "App móvil con contacto en +34123456789 para el equipo de trabajo.",
+            "pii:phone",
+            "+34123456789",
+        ),
+        (
+            "App móvil para juan@example.com y su equipo de trabajo.",
+            "pii:email",
+            "juan@example.com",
+        ),
+    ],
+)
+@pytest.mark.parametrize("path", ["/api/v1/estimate", "/api/v1/estimate/stream"])
+def test_input_rejection_reports_category_without_leaking_content(
+    monkeypatch, fake_provider, path, description, category, secret
+) -> None:
+    router, cache = fake_provider
+    settings = _settings(GUARDRAILS_MODE="enforce")
+    monkeypatch.setattr(llm_service, "get_settings", lambda: settings)
+    monkeypatch.setattr("app.routers.estimations.get_settings", lambda: settings)
+
+    with TestClient(app) as client:
+        response = client.post(path, json=make_payload(description=description))
+
+    assert response.status_code == 400
+    detail = response.json()["detail"]
+    assert detail.startswith(ERROR_DETAILS["input_rejected"])
+    assert f"category={category}" in detail
+    assert secret not in response.text
     assert router.calls == []
     assert cache._entries == {}
 

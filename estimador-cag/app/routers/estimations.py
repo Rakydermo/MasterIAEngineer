@@ -12,7 +12,6 @@ from app.config import Settings, get_settings
 from app.prompts.loader import DEFAULT_PROMPT_VERSION
 from app.schemas.estimation import EstimationRequest, EstimationResponse
 from app.schemas.stream import (
-    ERROR_DETAILS,
     DoneEvent,
     ErrorCode,
     ErrorEvent,
@@ -41,6 +40,7 @@ from app.services.llm_service import (
     _serves_hit,
     _translate_error,
     check_input_guardrails,
+    error_detail_for,
     generate_estimation,
     open_estimation_stream,
 )
@@ -91,7 +91,7 @@ def _http_error(exc: LLMServiceError) -> HTTPException:
     )
     return HTTPException(
         status_code=STATUS_BY_CODE[code],
-        detail=ERROR_DETAILS[code],
+        detail=error_detail_for(exc, code),
         headers=headers,
     )
 
