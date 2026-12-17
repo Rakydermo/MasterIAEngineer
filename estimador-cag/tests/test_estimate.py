@@ -4,9 +4,9 @@ from fastapi.testclient import TestClient
 
 from app.main import app
 from app.prompts.loader import DEFAULT_PROMPT_VERSION
+from app.schemas.stream import ERROR_DETAILS
 from app.services import llm_service
-from app.services.cache import InMemoryCache
-from tests.helpers import VALID_RESULT, VALID_RESULT_JSON, make_payload
+from tests.helpers import VALID_RESULT, VALID_RESULT_JSON, enable_semantic_cache, make_payload
 
 INTERNAL_RESULT = {
     "result": VALID_RESULT,
@@ -41,6 +41,24 @@ def test_estimate_returns_only_result_and_prompt_version(monkeypatch) -> None:
         "result": VALID_RESULT,
         "prompt_version": "v2",
     }
+    assert response.headers.get("x-request-id")
+
+
+def test_estimate_maps_invalid_output_to_actionable_502(monkeypatch) -> None:
+    def _fail(request) -> dict:
+        raise llm_service.LLMInvalidOutputError("detalle rechazado SECRETO")
+
+    monkeypatch.setattr("app.routers.estimations.generate_estimation", _fail)
+
+    with TestClient(app) as client:
+        response = client.post("/api/v1/estimate", json=make_payload())
+
+    detail = response.json()["detail"]
+    assert response.status_code == 502
+    assert detail == ERROR_DETAILS["invalid_output"]
+    assert "vuelve a intentarlo" in detail
+    assert "request_id" in detail
+    assert "SECRETO" not in detail
     assert response.headers.get("x-request-id")
 
 
@@ -112,8 +130,7 @@ def test_identical_requests_use_the_cache(monkeypatch) -> None:
     monkeypatch.setattr(
         llm_service.litellm, "completion_cost", lambda completion_response: 0.001
     )
-    cache = InMemoryCache(ttl_s=60)
-    monkeypatch.setattr(llm_service, "get_cache", lambda: cache)
+    enable_semantic_cache(monkeypatch)
 
     payload = make_payload()
     with TestClient(app) as client:

@@ -86,3 +86,46 @@ El servicio DEBE (MUST) disponer de una versión de plantillas que instruya al m
 
 - **WHEN** pasan los tests golden de la versión estructurada
 - **THEN** ello acredita solo la corrección del renderizado, no la obediencia del modelo ni la precisión de la estimación
+
+### Requirement: Plantilla v3 de contención semántica
+
+El servicio DEBE (MUST) disponer de una versión `v3` que instruya al modelo para limitarse a la `description`, los ejemplos de referencia y las tarifas declaradas, para declarar explícitamente fuera de alcance cuando la información sea insuficiente o el proyecto no sea de desarrollo de software, y para no inventar detalles con conocimiento general para completar el esquema. La sección DEBE (MUST) incluir un ejemplo de la forma segura con resumen prefijado, confianza cero, fases vacías y totales a cero. Las versiones anteriores, incluida `v2` y sus pruebas golden, DEBEN (MUST) permanecer intactas. El texto renderizado NO DEBE (MUST NOT) presentarse como prueba de que el modelo obedece la instrucción ni de que la estimación es correcta.
+
+#### Scenario: Restricción de conocimiento
+
+- **WHEN** se renderiza la versión `v3`
+- **THEN** el mensaje de sistema indica que solo se usen la descripción, los ejemplos y las tarifas, y que no se inventen detalles
+
+#### Scenario: Ejemplo de forma segura
+
+- **WHEN** se renderiza la versión `v3`
+- **THEN** los ejemplos incluyen una respuesta fuera de alcance con resumen prefijado, confianza cero, fases vacías y totales a cero
+
+#### Scenario: Versiones anteriores intactas
+
+- **WHEN** se selecciona `v2` o `v1` después de introducir `v3`
+- **THEN** su texto renderizado y sus golden siguen siendo los que tenían antes del cambio
+
+#### Scenario: Alcance de la prueba
+
+- **WHEN** pasan los tests golden de `v3`
+- **THEN** ello acredita solo la corrección del renderizado, no la obediencia del modelo ni la precisión de la estimación
+
+### Requirement: Regla de coherencia de totales en la plantilla v3
+
+La versión por defecto `v3` DEBE (MUST) instruir al modelo para calcular `total_duration_weeks` como suma exacta de las `duration_weeks` de todas las fases y `total_cost_eur` como suma exacta de las `cost_eur`, en lugar de estimar los totales de forma independiente. El texto DEBE (MUST) declarar explícitamente la tolerancia ya vigente —como máximo una semana de diferencia y un 5 % del coste total— y DEBE (MUST) evitar la expresión ambigua «diferencias de redondeo» sin cuantificarla. Recalcular los totales al adaptar los ejemplos a una descripción concreta NO DEBE (MUST NOT) presentarse como invención de datos: es una operación sobre las fases devueltas. Las versiones `v1` y `v2`, con sus textos y pruebas golden, DEBEN (MUST) permanecer intactas. Este requisito acredita solo el texto renderizado: NO DEBE (MUST NOT) presentarse como evidencia de obediencia del modelo ni de precisión de la estimación.
+
+#### Scenario: Regla constructiva de totales
+
+- **WHEN** se renderiza la plantilla `v3` para cualquier petición tipada válida
+- **THEN** el mensaje de sistema indica que los totales se calculan como suma exacta de las fases, sin estimarlos por separado
+
+#### Scenario: Tolerancia declarada
+
+- **WHEN** se renderiza la plantilla `v3`
+- **THEN** el mensaje de sistema declara la tolerancia máxima de una semana y un 5 % del coste, sin remitirse solo a «diferencias de redondeo»
+
+#### Scenario: Versiones anteriores intactas
+
+- **WHEN** se selecciona `v1` o `v2` tras introducir la regla en `v3`
+- **THEN** su texto renderizado y su valor golden siguen siendo idénticos a los anteriores al cambio

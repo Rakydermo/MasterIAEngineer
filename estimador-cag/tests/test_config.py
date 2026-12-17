@@ -147,3 +147,58 @@ def test_confidence_threshold_out_of_range_is_rejected(value: int) -> None:
 def test_moderation_score_threshold_out_of_range_is_rejected(value: float) -> None:
     with pytest.raises(ValidationError):
         _build(GUARDRAILS_MODERATION_SCORE_THRESHOLD=value)
+
+
+def test_embedding_defaults_are_valid() -> None:
+    settings = _build()
+
+    assert settings.EMBEDDING_MODEL == "voyage/voyage-4-lite"
+    assert settings.EMBEDDING_TIMEOUT_S == 10
+    assert settings.SEMANTIC_CACHE_MODE == "log_only"
+    assert settings.SEMANTIC_CACHE_DISTANCE_THRESHOLD == 0.08
+    assert settings.SEMANTIC_CACHE_TOP_K == 1
+
+
+def test_cache_enabled_with_voyage_key_is_accepted() -> None:
+    settings = _build(CACHE_ENABLED=True, VOYAGE_API_KEY="test")
+
+    assert settings.CACHE_ENABLED is True
+    assert settings.VOYAGE_API_KEY == "test"
+
+
+def test_cache_enabled_without_voyage_key_is_rejected() -> None:
+    with pytest.raises(ValidationError):
+        _build(CACHE_ENABLED=True, VOYAGE_API_KEY=None)
+
+
+@pytest.mark.parametrize(
+    "model",
+    ["voyage-4-lite", "openai/text-embedding-3-small", "voyage/"],
+)
+def test_embedding_model_without_supported_provider_is_rejected(model: str) -> None:
+    with pytest.raises(ValidationError):
+        _build(EMBEDDING_MODEL=model)
+
+
+@pytest.mark.parametrize("value", [-0.1, 2.1])
+def test_distance_threshold_out_of_range_is_rejected(value: float) -> None:
+    with pytest.raises(ValidationError):
+        _build(SEMANTIC_CACHE_DISTANCE_THRESHOLD=value)
+
+
+@pytest.mark.parametrize("value", [0, -1])
+def test_non_positive_embedding_timeout_is_rejected(value: int) -> None:
+    with pytest.raises(ValidationError):
+        _build(EMBEDDING_TIMEOUT_S=value)
+
+
+@pytest.mark.parametrize("value", [0, -1])
+def test_non_positive_top_k_is_rejected(value: int) -> None:
+    with pytest.raises(ValidationError):
+        _build(SEMANTIC_CACHE_TOP_K=value)
+
+
+@pytest.mark.parametrize("mode", ["block", ""])
+def test_invalid_semantic_cache_mode_is_rejected(mode: str) -> None:
+    with pytest.raises(ValidationError):
+        _build(SEMANTIC_CACHE_MODE=mode)

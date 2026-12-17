@@ -18,6 +18,7 @@ from app.schemas.estimation import (
     RESULT_SCHEMA_VERSION,
     EstimationRequest,
     EstimationResult,
+    EstimationTotalsError,
 )
 from app.schemas.stream import (
     ERROR_DETAILS,
@@ -30,12 +31,15 @@ from app.schemas.stream import (
 )
 from app.services.cache import (
     Cache,
-    build_cache_key,
+    SemanticHit,
+    SemanticLookup,
+    build_bucket_key,
     get_cache,
     normalize_description,
     prompt_fingerprint,
     reset_cache_state,
-    short_cache_key,
+    semantic_lookup,
+    semantic_store,
 )
 from app.services.guardrails import (
     ACTION_ACCEPT,
@@ -101,16 +105,51 @@ class LLMCapacityError(LLMServiceError):
 class LLMInvalidOutputError(LLMServiceError):
     """The provider replied but the result failed local validation."""
 
+    def __init__(
+        self,
+        message: str,
+        *,
+        cause: str = "schema",
+        weeks_sum: int | None = None,
+        total_weeks: int | None = None,
+        phases_count: int | None = None,
+        confidence_pct: int | None = None,
+        marked: bool | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.cause = cause
+        self.weeks_sum = weeks_sum
+        self.total_weeks = total_weeks
+        self.phases_count = phases_count
+        self.confidence_pct = confidence_pct
+        self.marked = marked
+
     @staticmethod
     def from_validation_error(exc: ValidationError) -> "LLMInvalidOutputError":
         """Describe only field locations and error types, never the content."""
+        errors = exc.errors()
         locations = []
-        for error in exc.errors():
+        for error in errors:
             loc = ".".join(str(part) for part in error["loc"])
             # Model-level validators have no loc; their message is a static
             # string from our own validators, so it leaks no content.
             locations.append(f"{loc}:{error['type']}" if loc else error["msg"])
-        return LLMInvalidOutputError(f"invalid estimation output: {', '.join(locations)}")
+        diagnostics: dict[str, Any] = {}
+        for error in errors:
+            underlying = error.get("ctx", {}).get("error")
+            if isinstance(underlying, EstimationTotalsError):
+                diagnostics = {
+                    "cause": underlying.cause,
+                    "weeks_sum": underlying.weeks_sum,
+                    "total_weeks": underlying.total_weeks,
+                    "phases_count": underlying.phases_count,
+                    "confidence_pct": underlying.confidence_pct,
+                    "marked": underlying.marked,
+                }
+                break
+        return LLMInvalidOutputError(
+            f"invalid estimation output: {', '.join(locations)}", **diagnostics
+        )
 
 
 class LLMInputRejectedError(LLMServiceError):
@@ -469,6 +508,7 @@ def _normalize_response(
         },
         "cache_hit": False,
         "prompt_version": prompt_version,
+        "result_schema_version": RESULT_SCHEMA_VERSION,
     }
     return payload
 
@@ -496,13 +536,19 @@ def _log_failure(
 def _log_invalid_output_retry(
     exc: LLMInvalidOutputError, attempt: int, total_attempts: int
 ) -> None:
-    """Log a validation retry with locations only; never the rejected content."""
+    """Log a validation retry with cause and numbers; never rejected content."""
     log.warning(
         "llm_invalid_output_retry",
         attempt=attempt + 1,
         max_attempts=total_attempts,
         error=str(exc),
         result_schema_version=RESULT_SCHEMA_VERSION,
+        cause=exc.cause,
+        weeks_sum=exc.weeks_sum,
+        total_weeks=exc.total_weeks,
+        phases_count=exc.phases_count,
+        confidence_pct=exc.confidence_pct,
+        marked=exc.marked,
     )
 
 
@@ -516,38 +562,37 @@ def _elapsed_ms(started: float | None) -> float | None:
         return None
 
 
-def _cache_lookup(cache: Cache, key: str) -> dict[str, Any] | None:
-    """Read the cache, treating any failure as a miss."""
-    try:
-        return cache.get(key)
-    except Exception as exc:
-        log.warning("cache_unavailable", operation="get", error=str(exc))
-        return None
+def _serves_hit(hit: SemanticHit | None, settings: Settings) -> bool:
+    """Only ``enforce`` serves a hit; ``log_only`` observes it and calls the provider."""
+    return hit is not None and settings.SEMANTIC_CACHE_MODE == "enforce"
 
 
-def _cache_store(cache: Cache, key: str, result: dict[str, Any]) -> None:
-    """Persist a successful estimation, ignoring cache failures."""
-    entry = {
-        "result": result["result"],
-        "result_schema_version": RESULT_SCHEMA_VERSION,
-        "model": result["model"],
-        "provider": result["provider"],
-        "usage": dict(result["usage"]),
-        "prompt_version": result["prompt_version"],
-    }
-    try:
-        cache.set(key, entry)
-    except Exception as exc:
-        log.warning("cache_unavailable", operation="set", error=str(exc))
+def _log_observed_hit(
+    hit: SemanticHit, bucket: str, lookup: SemanticLookup, started: float
+) -> None:
+    """Record a hit that is not served, so the threshold can be calibrated."""
+    log.info(
+        "semantic_cache_hit_observed",
+        outcome="log_only",
+        bucket=bucket,
+        similarity=round(hit.score, 6),
+        neighbor_id=hit.neighbor_id,
+        mode="log_only",
+        duration_ms=_elapsed_ms(started),
+        embedding_ms=lookup.embedding_ms,
+        cache_lookup_ms=lookup.lookup_ms,
+    )
 
 
 def _cache_hit(
-    cached: dict[str, Any],
-    cache_key: str,
+    hit: SemanticHit,
+    bucket: str,
     started: float,
-    cache_lookup_ms: float | None = None,
+    lookup: SemanticLookup,
 ) -> dict[str, Any]:
-    """Build the service contract for a response served from the cache."""
+    """Build the service contract for a semantically cached response."""
+    cached = hit.payload
+    result_schema_version = cached.get("result_schema_version", RESULT_SCHEMA_VERSION)
     result = {
         "result": cached["result"],
         "model": cached["model"],
@@ -561,19 +606,23 @@ def _cache_hit(
         "cache_hit": True,
         "duration_ms": _elapsed_ms(started),
         "prompt_version": cached.get("prompt_version", DEFAULT_PROMPT_VERSION),
+        "result_schema_version": result_schema_version,
     }
     log.info(
         "estimation_completed",
         outcome="cache_hit",
         duration_ms=result["duration_ms"],
         cache_hit=True,
-        cache_key=short_cache_key(cache_key),
+        bucket=bucket,
+        similarity=round(hit.score, 6),
+        neighbor_id=hit.neighbor_id,
         cost_avoided_usd=cached.get("usage", {}).get("cost_usd"),
-        cache_lookup_ms=cache_lookup_ms,
+        embedding_ms=lookup.embedding_ms,
+        cache_lookup_ms=lookup.lookup_ms,
         provider=result["provider"],
         model=result["model"],
         prompt_version=result["prompt_version"],
-        result_schema_version=cached.get("result_schema_version", RESULT_SCHEMA_VERSION),
+        result_schema_version=result_schema_version,
     )
     return result
 
@@ -589,19 +638,23 @@ def generate_estimation(
     check_input_guardrails(request, settings)
     messages = _messages_for(request, version)
     cache = get_cache()
-    cache_key = (
-        build_cache_key(
-            messages,
+    bucket = (
+        build_bucket_key(
+            request,
             MAX_TOKENS,
             TEMPERATURE,
             settings.configured_models(),
             version,
+            settings,
             result_schema_version=RESULT_SCHEMA_VERSION,
             response_format="estimation_result",
             guardrail_policy_version=guardrail_policy_version(settings, version),
         )
         if cache is not None
         else None
+    )
+    lookup = (
+        semantic_lookup(cache, request.description, bucket) if bucket is not None else None
     )
 
     log.info(
@@ -612,16 +665,16 @@ def generate_estimation(
         temperature=TEMPERATURE,
         prompt=prompt_fingerprint(messages, version),
         result_schema_version=RESULT_SCHEMA_VERSION,
+        bucket=bucket,
+        semantic_cache_mode=settings.SEMANTIC_CACHE_MODE,
     )
 
-    cache_lookup_ms: float | None = None
-    if cache is not None and cache_key is not None:
-        cache_started = time.perf_counter()
-        cached = _cache_lookup(cache, cache_key)
-        cache_lookup_ms = round((time.perf_counter() - cache_started) * 1000, 1)
-        if cached is not None:
-            return _cache_hit(cached, cache_key, started, cache_lookup_ms)
+    if lookup is not None and lookup.hit is not None:
+        if _serves_hit(lookup.hit, settings):
+            return _cache_hit(lookup.hit, bucket, started, lookup)
+        _log_observed_hit(lookup.hit, bucket, lookup, started)
 
+    cache_lookup_ms = lookup.lookup_ms if lookup is not None else None
     semaphore = _get_semaphore()
     if not semaphore.acquire(blocking=False):
         log.warning("llm_capacity_exhausted", max_concurrency=settings.LLM_MAX_CONCURRENCY)
@@ -658,7 +711,8 @@ def generate_estimation(
             verdict = check_output_guardrails(validated, settings)
             if verdict.action != ACTION_ACCEPT:
                 semantic_exc = LLMInvalidOutputError(
-                    "invalid estimation output: semantic guardrail"
+                    "invalid estimation output: semantic guardrail",
+                    cause="semantic_guardrail",
                 )
                 if verdict.action == ACTION_RETRY and attempt + 1 < total_attempts:
                     _log_invalid_output_retry(semantic_exc, attempt, total_attempts)
@@ -677,16 +731,22 @@ def generate_estimation(
     provider_ms = round((time.perf_counter() - provider_started) * 1000, 1)
     complete = not _is_truncated(reason)
     result = _normalize_response(response, settings, reason, version, validated)
+    if cache is not None and bucket is not None and complete:
+        semantic_store(
+            cache,
+            request.description,
+            bucket,
+            result,
+            lookup.vector if lookup is not None else None,
+        )
     result["duration_ms"] = _elapsed_ms(started)
-    if cache is not None and cache_key is not None and complete:
-        _cache_store(cache, cache_key, result)
 
     log.info(
         "estimation_completed",
         outcome="success",
         duration_ms=result["duration_ms"],
         cache_hit=False,
-        cache_key=short_cache_key(cache_key) if cache_key is not None else None,
+        bucket=bucket,
         cost_avoided_usd=None,
         provider=result["provider"],
         model=result["model"],
@@ -699,6 +759,7 @@ def generate_estimation(
         cost_usd=result["usage"]["cost_usd"],
         finish_reason=reason,
         complete=complete,
+        embedding_ms=lookup.embedding_ms if lookup is not None else None,
         cache_lookup_ms=cache_lookup_ms,
         provider_ms=provider_ms,
         **_route_fields(),
@@ -775,18 +836,21 @@ def open_estimation_stream(
     messages: list[dict[str, str]],
     settings: Settings,
     cache: Cache | None,
-    cache_key: str | None,
+    bucket: str | None,
     semaphore: threading.BoundedSemaphore,
     request_id: str,
+    description: str | None = None,
+    vector: list[float] | None = None,
     cache_lookup_ms: float | None = None,
+    embedding_ms: float | None = None,
     started: float | None = None,
     prompt_version: str = DEFAULT_PROMPT_VERSION,
 ) -> Iterator[StreamEvent]:
     """Accumulate a structured result, validate it, then emit a terminal event.
 
     No partial fragments are yielded: a JSON object is only useful once it is
-    complete. The caller acquires ``semaphore`` before starting the generator
-    and this generator always releases it.
+    complete. The caller resolves the semantic lookup and acquires ``semaphore``
+    before starting the generator; this generator always releases it.
     """
     started = started if started is not None else time.perf_counter()
     _last_attempt.set(None)
@@ -803,6 +867,8 @@ def open_estimation_stream(
         temperature=TEMPERATURE,
         prompt=prompt_fingerprint(messages, prompt_version),
         result_schema_version=RESULT_SCHEMA_VERSION,
+        bucket=bucket,
+        semantic_cache_mode=settings.SEMANTIC_CACHE_MODE,
     )
 
     try:
@@ -845,7 +911,8 @@ def open_estimation_stream(
             verdict = check_output_guardrails(validated, settings)
             if verdict.action != ACTION_ACCEPT:
                 semantic_exc = LLMInvalidOutputError(
-                    "invalid estimation output: semantic guardrail"
+                    "invalid estimation output: semantic guardrail",
+                    cause="semantic_guardrail",
                 )
                 if verdict.action == ACTION_RETRY and attempt + 1 < total_attempts:
                     _log_invalid_output_retry(semantic_exc, attempt, total_attempts)
@@ -868,15 +935,15 @@ def open_estimation_stream(
             "prompt_version": prompt_version,
             "result_schema_version": RESULT_SCHEMA_VERSION,
         }
-        if cache is not None and cache_key is not None and complete:
-            _cache_store(cache, cache_key, result)
+        if cache is not None and bucket is not None and complete and description is not None:
+            semantic_store(cache, description, bucket, result, vector)
 
         log.info(
             "estimation_completed",
             outcome="success",
             duration_ms=_elapsed_ms(started),
             cache_hit=False,
-            cache_key=short_cache_key(cache_key) if cache_key is not None else None,
+            bucket=bucket,
             cost_avoided_usd=None,
             provider=provider,
             model=model,
@@ -889,6 +956,7 @@ def open_estimation_stream(
             cost_usd=usage_payload["cost_usd"],
             finish_reason=finish_reason,
             complete=complete,
+            embedding_ms=embedding_ms,
             cache_lookup_ms=cache_lookup_ms,
             provider_ms=provider_ms,
             **_route_fields(),

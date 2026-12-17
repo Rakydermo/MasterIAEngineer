@@ -59,11 +59,17 @@ El Router se construye al arrancar: si algún despliegue configurado no soporta 
 | `GUARDRAILS_MODERATION_MODEL` | no | `omni-moderation-latest` | Modelo de moderación; su versión forma parte de la clave de cache |
 | `GUARDRAILS_MODERATION_SCORE_THRESHOLD` | no | `0.5` | Umbral de score por categoría, entre `0` y `1` |
 | `GUARDRAILS_CONFIDENCE_MIN_PCT` | no | `30` | Confianza mínima para aceptar una estimación sin marcador de fuera de alcance |
-| `CACHE_ENABLED` | no | `false` | Activa el cache exacto de estimaciones |
-| `CACHE_BACKEND` | no | `redis` | `redis` (compartido entre procesos) o `memory` (local al proceso, sin Redis) |
-| `REDIS_URL` | no | `redis://localhost:6379/0` | Conexión a Redis cuando el cache está activo |
-| `CACHE_TTL_S` | no | `86400` | Vida de cada entrada del cache, en segundos |
+| `CACHE_ENABLED` | no | `false` | Activa el cache semántico de estimaciones |
+| `CACHE_BACKEND` | no | `redis` | `redis` (índice vectorial compartido) o `memory` (coseno local, solo tests) |
+| `REDIS_URL` | no | `redis://localhost:6379/0` | Conexión a Redis 8+ con búsqueda vectorial cuando el cache está activo |
+| `CACHE_TTL_S` | no | `86400` | Vida de cada entrada del índice, en segundos |
 | `CACHE_TIMEOUT_MS` | no | `100` | Tiempo máximo de acceso a Redis; al superarlo se actúa como miss |
+| `EMBEDDING_MODEL` | no | `voyage/voyage-4-lite` | Modelo de embeddings, con prefijo de proveedor obligatorio; produce 1024 dimensiones |
+| `VOYAGE_API_KEY` | si `CACHE_ENABLED=true` | — | Clave de Voyage; se exige solo cuando el cache está activo |
+| `EMBEDDING_TIMEOUT_S` | no | `10` | Tiempo máximo de la llamada de embedding; al superarlo se actúa como miss |
+| `SEMANTIC_CACHE_MODE` | no | `log_only` | `log_only` calcula y registra similitud sin servir hits; `enforce` sirve hits sobre el umbral |
+| `SEMANTIC_CACHE_DISTANCE_THRESHOLD` | no | `0.08` | Distancia coseno máxima de Redis [0-2]; `0.08` equivale a similitud 0.92 |
+| `SEMANTIC_CACHE_TOP_K` | no | `1` | Vecinos más cercanos que se consultan por bucket |
 | `APP_ENV` | no | `development` | `development`, `staging` o `production` |
 | `LOG_LEVEL` | no | `DEBUG` | `DEBUG`, `INFO`, `WARNING` o `ERROR` |
 
@@ -73,19 +79,21 @@ El Router se construye al arrancar: si algún despliegue configurado no soporta 
 
 `app/prompts/loader.py` expone `render_estimation_prompt(request, version="v3") -> (system, user)`. Cada versión es un directorio con `system.j2`, `user.j2` y `examples.j2`. El loader usa `StrictUndefined`, `trim_blocks=True` y `lstrip_blocks=True`: una variable ausente provoca un error explícito en lugar de renderizar una cadena vacía. `system.j2` contiene bloques condicionales según `output_format` y `detail_level`, e incluye los ejemplos con `{% include "examples.j2" %}`. La versión `v2` pide los campos del `EstimationResult`; la versión `v3` añade la sección de contención —solo descripción, ejemplos y tarifas, sin inventar— y el ejemplo de respuesta fuera de alcance. `v3` es la versión por defecto; `v1` y `v2` permanecen intactas con sus tests golden. El texto renderizado no prueba que el modelo obedezca ni que la estimación sea correcta.
 
-Para añadir una versión nueva, copia el directorio, edita las plantillas y cambia la versión por defecto en una sola línea. La versión efectiva viaja en `prompt_version`, en la huella del log y en la clave de cache, así que dos versiones no pueden compartir una respuesta cacheada. Los `.j2` se empaquetan con el servicio y se resuelven desde el paquete, no desde el directorio de trabajo.
+Para añadir una versión nueva, copia el directorio, edita las plantillas y cambia la versión por defecto en una sola línea. La versión efectiva viaja en `prompt_version`, en la huella del log y en el bucket del cache, así que dos versiones no pueden compartir una respuesta cacheada. Los `.j2` se empaquetan con el servicio y se resuelven desde el paquete, no desde el directorio de trabajo.
 
 Los tests de plantilla comprueban el compilador: rama elegida por enum, inclusión de ejemplos, fallo ante variable ausente y texto golden por versión. No comprueban que el modelo obedezca el formato ni que la estimación sea correcta.
 
-## Cache exacto
+## Cache semántico
 
-Con `CACHE_ENABLED=true` el servicio guarda cada estimación y la reutiliza cuando la petición es idéntica: misma descripción (ignorando diferencias de espacios), mismos parámetros tipados, mismo prompt renderizado, misma versión del prompt, misma versión del esquema de salida y mismo formato de respuesta, mismo `max_tokens`, misma `temperature` y misma lista de despliegues. La clave es un hash de todo eso, así que cambiar las plantillas o el modelo invalida el cache automáticamente. El backend por defecto es Redis; con `CACHE_BACKEND=memory` el cache vive solo en el proceso, sin depender de Redis.
+Con `CACHE_ENABLED=true` el servicio calcula el embedding de la descripción y busca el vecino más cercano dentro de un bucket determinista: parámetros tipados, prompt renderizado, versión del prompt, versión del esquema, formato de respuesta, política de guardrails, lista de despliegues y modelo de embeddings. Dos descripciones distintas que expresan la misma intención comparten bucket y pueden servir la misma estimación. La descripción se conserva como `prompt` del índice con TTL; no se usa como contexto para construir el prompt.
 
-- La llamada fija `temperature=0` para que un hit devuelva el mismo contenido que generaría un miss.
-- Un hit no consume concurrencia: se resuelve antes del semáforo.
-- Si Redis falla o supera `CACHE_TIMEOUT_MS`, el servicio registra `cache_unavailable` y continúa como un miss. Con `CACHE_ENABLED=false` (por defecto) no se consulta Redis y el arranque no depende de él.
-- Las respuestas truncadas por `max_tokens` no se almacenan.
-- La versión del payload de cache se elevó a `4` y cambió el prefijo de clave; las entradas de contratos anteriores (texto) se tratan como miss y nunca se sirven como `result`.
+- El modo por defecto es `log_only`: se calcula la similitud y se registra, pero siempre se llama al proveedor. Cambiar a `enforce` activa los hits sobre `SEMANTIC_CACHE_DISTANCE_THRESHOLD`.
+- Un hit no consume concurrencia: se resuelve antes del semáforo y no registra fase de proveedor.
+- Si Redis o el proveedor de embeddings fallan o superan su timeout, el servicio registra `cache_unavailable` y continúa como un miss. Con `CACHE_ENABLED=false` (por defecto) no se consulta Redis ni Voyage.
+- Solo se almacenan resultados validados, que superaron los guardrails de salida y no están truncados.
+- El TTL se fija al escribir (`refresh_ttl_on_hit=false`): un hit no lo extiende.
+- La respuesta JSON no incluye estado de cache; el streaming conserva `meta.cache_hit`.
+- Las entradas del cache exacto anterior quedan inalcanzables y desaparecen por TTL; no hace falta borrarlas.
 
 ## Logging y trazabilidad
 
@@ -99,7 +107,7 @@ Con `CACHE_ENABLED=true` el servicio guarda cada estimación y la reutiliza cuan
 | `llm_response_received` | `provider`, `model`, tokens, `cost_usd`, `finish_reason`, `result_schema_version` |
 | `llm_invalid_output_retry` | `attempt`, `max_attempts`, `error` (solo `loc:type`, nunca el contenido rechazado), `result_schema_version` |
 | `llm_router_startup_failed` | `error_type`, `error` (arranque abortado por despliegue sin soporte de salida estructurada) |
-| `estimation_completed` | `outcome`, `cache_hit`, `duration_ms`, `prompt_version`, `result_schema_version`, `structured_attempts` (1 = válido al primer intento), tokens, `cost_usd`, `finish_reason`, `complete`, `deployment`, `retries`, `fallback` |
+| `estimation_completed` | `outcome`, `cache_hit`, `bucket`, `similarity`, `neighbor_id`, `cache_lookup_ms`, `embedding_ms`, `duration_ms`, `prompt_version`, `result_schema_version`, `structured_attempts` (1 = válido al primer intento), tokens, `cost_usd`, `finish_reason`, `complete`, `deployment`, `retries`, `fallback` |
 | `estimation_failed` | `error_type`, `error`, `provider`, `model`, `deployment`, latencias |
 
 El campo `prompt` es una huella: roles, longitudes de mensaje, `sha256` del contenido normalizado, versión de la plantilla y versión del esquema de salida. La descripción y la estimación **no se escriben en el log**.

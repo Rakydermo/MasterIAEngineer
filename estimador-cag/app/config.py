@@ -5,6 +5,7 @@ from pydantic import Field, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 SUPPORTED_PROVIDERS = ("openai", "anthropic")
+EMBEDDING_PROVIDERS = ("voyage",)
 CACHE_BACKENDS = ("redis", "memory")
 
 
@@ -51,6 +52,13 @@ class Settings(BaseSettings):
     CACHE_TIMEOUT_MS: int = Field(default=100, gt=0)
     CACHE_BACKEND: Literal["redis", "memory"] = "redis"
 
+    VOYAGE_API_KEY: str | None = None
+    EMBEDDING_MODEL: str = "voyage/voyage-4-lite"
+    EMBEDDING_TIMEOUT_S: float = Field(default=10, gt=0)
+    SEMANTIC_CACHE_MODE: Literal["log_only", "enforce"] = "log_only"
+    SEMANTIC_CACHE_DISTANCE_THRESHOLD: float = Field(default=0.08, ge=0, le=2)
+    SEMANTIC_CACHE_TOP_K: int = Field(default=1, ge=1)
+
     APP_ENV: Literal["development", "staging", "production"] = "development"
     LOG_LEVEL: Literal["DEBUG", "INFO", "WARNING", "ERROR"] = "DEBUG"
 
@@ -83,6 +91,20 @@ class Settings(BaseSettings):
             raise ValueError(
                 "OPENAI_API_KEY is required when GUARDRAILS_MODERATION_BACKEND=openai"
             )
+
+        embedding_provider, embedding_name = split_model_id(self.EMBEDDING_MODEL)
+        if not embedding_name or embedding_provider not in EMBEDDING_PROVIDERS:
+            raise ValueError(
+                f"EMBEDDING_MODEL '{self.EMBEDDING_MODEL}' must be prefixed with a "
+                f"supported provider ({', '.join(EMBEDDING_PROVIDERS)})"
+            )
+        if self.CACHE_ENABLED:
+            embedding_keys = {"voyage": self.VOYAGE_API_KEY}
+            if not embedding_keys.get(embedding_provider):
+                raise ValueError(
+                    f"{embedding_provider.upper()}_API_KEY is required when the cache "
+                    "is enabled"
+                )
 
         if self.LLM_STREAM_MAX_DURATION_S is None:
             derived = self.LLM_READ_TIMEOUT_S * (len(models) + self.LLM_MAX_RETRIES)

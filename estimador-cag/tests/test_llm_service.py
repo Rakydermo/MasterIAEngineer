@@ -12,7 +12,7 @@ from app.config import Settings, get_settings
 from app.prompts.loader import DEFAULT_PROMPT_VERSION
 from app.schemas.estimation import EstimationResult
 from app.services import llm_service
-from app.services.cache import InMemoryCache, build_cache_key
+from app.services.cache import build_bucket_key, prompt_fingerprint
 from app.services.llm_service import (
     LLMCapacityError,
     LLMConfigError,
@@ -21,7 +21,14 @@ from app.services.llm_service import (
     LLMUpstreamError,
     reset_llm_state,
 )
-from tests.helpers import DESCRIPTION, VALID_RESULT, VALID_RESULT_JSON, make_request
+from tests.helpers import (
+    DESCRIPTION,
+    VALID_RESULT,
+    VALID_RESULT_JSON,
+    enable_semantic_cache,
+    fake_embed,
+    make_request,
+)
 
 REQUEST = make_request()
 
@@ -143,6 +150,20 @@ def test_invalid_output_retry_is_logged_without_content(monkeypatch) -> None:
     assert retries[0]["max_attempts"] == 2
     assert retries[0]["result_schema_version"] == "v1"
     assert "total_duration_weeks" in retries[0]["error"]
+    assert retries[0]["cause"] == "weeks_sum"
+    assert retries[0]["weeks_sum"] == 10
+    assert retries[0]["total_weeks"] == 999
+    assert retries[0]["phases_count"] == 2
+    assert retries[0]["confidence_pct"] == 80
+    assert retries[0]["marked"] is False
+    assert fake.calls[0]["messages"] == fake.calls[1]["messages"]
+    assert prompt_fingerprint(
+        fake.calls[0]["messages"], DEFAULT_PROMPT_VERSION
+    ) == prompt_fingerprint(fake.calls[1]["messages"], DEFAULT_PROMPT_VERSION)
+    assert DESCRIPTION not in str(retries[0])
+    assert "SECRETO-RETRY" not in str(retries[0])
+    assert "Design" not in str(retries[0])
+    assert "Build" not in str(retries[0])
     completed = next(
         event for event in logs if event["event"] == "estimation_completed"
     )
@@ -443,17 +464,15 @@ def test_timeout_is_translated_before_upstream(monkeypatch) -> None:
 class BrokenCache:
     """Cache that fails on every operation, to exercise the fail-open path."""
 
-    def get(self, key: str):
+    def lookup(self, description, bucket, vector=None):
         raise ConnectionError("cache down")
 
-    def set(self, key: str, value) -> None:
+    def store(self, description, bucket, payload, vector=None) -> None:
         raise ConnectionError("cache down")
 
 
-def _enable_cache(monkeypatch, ttl_s: int = 60) -> InMemoryCache:
-    cache = InMemoryCache(ttl_s=ttl_s)
-    monkeypatch.setattr(llm_service, "get_cache", lambda: cache)
-    return cache
+def _enable_cache(monkeypatch, ttl_s: int = 60, mode: str = "enforce"):
+    return enable_semantic_cache(monkeypatch, mode=mode, ttl_s=ttl_s)
 
 
 def test_provider_call_pins_temperature(monkeypatch) -> None:
@@ -560,7 +579,7 @@ def test_cache_failure_falls_back_to_the_provider(monkeypatch) -> None:
         for event in logs
         if event["event"] == "cache_unavailable"
     ]
-    assert operations == ["get", "set"]
+    assert operations == ["lookup", "store"]
 
 
 def test_cache_logs_carry_hit_marker_key_and_saved_cost(monkeypatch) -> None:
@@ -581,7 +600,10 @@ def test_cache_logs_carry_hit_marker_key_and_saved_cost(monkeypatch) -> None:
     assert hit["cache_hit"] is True
     assert hit["prompt_version"] == DEFAULT_PROMPT_VERSION
     assert hit["result_schema_version"] == "v1"
-    assert hit["cache_key"]
+    assert len(hit["bucket"]) == 64
+    assert hit["similarity"] == pytest.approx(1.0)
+    assert len(hit["neighbor_id"]) == 12
+    assert hit["embedding_ms"] is not None
     assert hit["cost_avoided_usd"] == pytest.approx(0.00042)
 
     with capture_logs(
@@ -661,14 +683,17 @@ def test_finish_reason_is_logged_and_truncation_controls_cache(
     completed = next(event for event in logs if event["event"] == "estimation_completed")
     assert completed["finish_reason"] == expected
     assert completed["complete"] is complete
-    key = build_cache_key(
-        llm_service._messages_for(REQUEST),
+    settings = get_settings()
+    bucket = build_bucket_key(
+        REQUEST,
         llm_service.MAX_TOKENS,
         llm_service.TEMPERATURE,
-        get_settings().configured_models(),
+        settings.configured_models(),
         DEFAULT_PROMPT_VERSION,
+        settings,
     )
-    assert (cache.get(key) is not None) is complete
+    stored = cache.lookup(REQUEST.description, bucket, fake_embed(REQUEST.description))
+    assert (stored is not None) is complete
 
 
 def test_truncated_response_is_not_reused_from_cache(monkeypatch) -> None:
@@ -710,6 +735,7 @@ def test_cache_hit_logs_cache_latency_but_no_provider_latency(monkeypatch) -> No
 
     hit = next(event for event in logs if event["event"] == "estimation_completed")
     assert hit["cache_lookup_ms"] is not None
+    assert hit["embedding_ms"] is not None
     assert "provider_ms" not in hit
 
 
@@ -787,3 +813,132 @@ def test_failure_attributes_the_real_secondary_deployment(monkeypatch) -> None:
     assert failed["provider"] == "openai"
     assert failed["model"] == "gpt-4o-mini"
     assert failed["deployment"] == "openai/gpt-4o-mini"
+
+
+def test_log_only_observes_the_hit_but_always_calls_the_provider(monkeypatch) -> None:
+    _enable_cache(monkeypatch, mode="log_only")
+    fake = FakeRouter(response=make_response())
+    monkeypatch.setattr(llm_service, "_get_router", lambda: fake)
+
+    with capture_logs(processors=(structlog.contextvars.merge_contextvars,)) as logs:
+        llm_service.generate_estimation(REQUEST)
+        result = llm_service.generate_estimation(REQUEST)
+
+    assert result["cache_hit"] is False
+    assert len(fake.calls) == 2
+    observed = [event for event in logs if event["event"] == "semantic_cache_hit_observed"]
+    assert len(observed) == 1
+    assert observed[0]["mode"] == "log_only"
+    assert observed[0]["similarity"] == pytest.approx(1.0)
+    assert observed[0]["bucket"] and observed[0]["neighbor_id"]
+    assert DESCRIPTION not in str(observed[0])
+    assert VALID_RESULT["summary"] not in str(observed[0])
+
+
+def test_enforce_hit_bypasses_provider_and_keeps_stored_versions(monkeypatch) -> None:
+    cache = _enable_cache(monkeypatch)
+    fake = FakeRouter(response=make_response())
+    monkeypatch.setattr(llm_service, "_get_router", lambda: fake)
+    first = llm_service.generate_estimation(REQUEST)
+    assert first["cache_hit"] is False
+
+    settings = llm_service.get_settings()
+    bucket = build_bucket_key(
+        REQUEST,
+        llm_service.MAX_TOKENS,
+        llm_service.TEMPERATURE,
+        settings.configured_models(),
+        DEFAULT_PROMPT_VERSION,
+        settings,
+    )
+    stored = dict(
+        cache.lookup(
+            REQUEST.description, bucket, fake_embed(REQUEST.description)
+        ).payload
+    )
+    stored["prompt_version"] = "v0-almacenada"
+    stored["result_schema_version"] = "v0"
+    cache.store(REQUEST.description, bucket, stored, fake_embed(REQUEST.description))
+
+    second = llm_service.generate_estimation(REQUEST)
+
+    assert second["cache_hit"] is True
+    assert second["prompt_version"] == "v0-almacenada"
+    assert second["result_schema_version"] == "v0"
+    assert len(fake.calls) == 1
+
+
+def _raise(failure: Exception):
+    def _fail(text: str) -> list[float]:
+        raise failure
+
+    return _fail
+
+
+@pytest.mark.parametrize("failure", [TimeoutError("slow"), ConnectionError("down")])
+def test_embedding_failure_degrades_to_miss(monkeypatch, failure) -> None:
+    from app.services import cache as cache_module
+
+    _enable_cache(monkeypatch)
+    monkeypatch.setattr(cache_module, "embed_description", _raise(failure))
+    fake = FakeRouter(response=make_response())
+    monkeypatch.setattr(llm_service, "_get_router", lambda: fake)
+
+    with capture_logs(processors=(structlog.contextvars.merge_contextvars,)) as logs:
+        result = llm_service.generate_estimation(REQUEST)
+
+    assert result["result"] == VALID_RESULT
+    assert result["cache_hit"] is False
+    assert len(fake.calls) == 1
+    assert any(
+        event["event"] == "cache_unavailable" and event["operation"] == "embed"
+        for event in logs
+    )
+
+
+@pytest.mark.parametrize("failure", [TimeoutError("slow"), ConnectionError("down")])
+def test_embedding_failure_still_returns_200_and_warns(monkeypatch, failure) -> None:
+    from fastapi.testclient import TestClient
+
+    from app.main import app
+    from app.services import cache as cache_module
+    from tests.helpers import make_payload
+
+    _enable_cache(monkeypatch)
+    monkeypatch.setattr(cache_module, "embed_description", _raise(failure))
+    fake = FakeRouter(response=make_response())
+    monkeypatch.setattr(llm_service, "_get_router", lambda: fake)
+
+    with TestClient(app) as client:
+        with capture_logs(processors=(structlog.contextvars.merge_contextvars,)) as logs:
+            response = client.post("/api/v1/estimate", json=make_payload())
+
+    assert response.status_code == 200
+    assert response.json() == {
+        "result": VALID_RESULT,
+        "prompt_version": DEFAULT_PROMPT_VERSION,
+    }
+    assert len(fake.calls) == 1
+    assert any(
+        event["event"] == "cache_unavailable" and event["operation"] == "embed"
+        for event in logs
+    )
+
+
+def test_cache_backend_down_still_returns_200(monkeypatch) -> None:
+    from fastapi.testclient import TestClient
+
+    from app.main import app
+    from tests.helpers import make_payload
+
+    monkeypatch.setattr(llm_service, "get_cache", lambda: BrokenCache())
+    monkeypatch.setattr(
+        llm_service, "_get_router", lambda: FakeRouter(response=make_response())
+    )
+
+    with TestClient(app) as client:
+        with capture_logs(processors=(structlog.contextvars.merge_contextvars,)) as logs:
+            response = client.post("/api/v1/estimate", json=make_payload())
+
+    assert response.status_code == 200
+    assert any(event["event"] == "cache_unavailable" for event in logs)

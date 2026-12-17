@@ -126,7 +126,7 @@ Toda respuesta exitosa DEBE (MUST) exponer internamente el resultado estructurad
 
 ### Requirement: Registro de consumo y coste con cache exacto
 
-El servicio DEBE (MUST) registrar en el log, por cada petición, el proveedor, el modelo, los tokens de entrada y salida, el coste estimado y si la respuesta se sirvió desde el cache. En una llamada al proveedor, los tokens y el coste son los de esa llamada; en un hit no hay llamada y el registro DEBE (MUST) indicar el coste evitado.
+El servicio DEBE (MUST) registrar en el log, por cada petición, el proveedor, el modelo, los tokens de entrada y salida, el coste estimado y si la respuesta se sirvió desde el cache, junto con el bucket y la similitud del vecino cuando el origen sea el cache. En una llamada al proveedor, los tokens y el coste son los de esa llamada; en un hit no hay llamada y el registro DEBE (MUST) indicar el coste evitado.
 
 #### Scenario: Registro de una llamada al proveedor
 
@@ -138,54 +138,59 @@ El servicio DEBE (MUST) registrar en el log, por cada petición, el proveedor, e
 - **WHEN** la respuesta se sirve desde el cache
 - **THEN** el log incluye `cache_hit=true`, el proveedor y modelo que generaron la entrada y el coste que se ha evitado, sin tokens de esta petición
 
-### Requirement: Cache exacto de estimaciones
+#### Scenario: Registro de un hit semántico
 
-El servicio DEBE (MUST) reutilizar la estimación almacenada cuando reciba una petición cuyos parámetros efectivos de generación coincidan exactamente con los de una entrada previa. La clave DEBE (MUST) derivarse de todo lo que puede cambiar la respuesta: el contenido completo de los mensajes renderizados, los parámetros de generación, la lista ordenada de despliegues configurados, la versión de la plantilla de prompt, la versión del esquema de salida y el formato de respuesta declarado. Dos peticiones que solo difieran en espacios en blanco al inicio, al final o entre palabras de `description` DEBEN (MUST) considerarse la misma entrada. El contenido almacenado DEBE (MUST) corresponder al contrato de respuesta vigente y las entradas de un contrato anterior NO DEBEN (MUST NOT) servirse como respuestas del nuevo contrato.
+- **WHEN** la respuesta se sirve por similitud semántica
+- **THEN** el log incluye el bucket, la similitud observada y un identificador opaco del vecino, sin incluir la descripción literal ni el resultado
 
-#### Scenario: Hit exacto
+### Requirement: Cache semántico de estimaciones
 
-- **WHEN** llega una petición cuyos mensajes renderizados y parámetros coinciden con una entrada vigente del cache
-- **THEN** el servicio devuelve el resultado estructurado almacenado sin invocar al proveedor
+El servicio DEBE (MUST) reutilizar la estimación almacenada cuando la similitud entre la descripción recibida y la de una entrada vigente supere un umbral configurable y ambas pertenezcan al mismo bucket determinista. El bucket DEBE (MUST) derivarse de todo lo que puede cambiar la respuesta salvo la descripción libre: parámetros de generación, lista ordenada de despliegues, versión de la plantilla, versión del esquema de salida, formato de respuesta declarado, versión de la política de guardrails y los valores tipados de `project_type`, `detail_level` y `output_format`. La similitud DEBE (MUST) medirse con vectores generados por el mismo modelo y dimensión tanto al indexar como al consultar. Solo resultados validados, que hayan superado todas las capas de guardrails activas y cuyo motivo de finalización no indique truncamiento, DEBEN (MUST) almacenarse. El contenido almacenado DEBE (MUST) corresponder al contrato vigente y las entradas de un contrato anterior NO DEBEN (MUST NOT) servirse como respuestas del nuevo contrato.
 
-#### Scenario: Miss y almacenamiento
+#### Scenario: Hit por reformulación
 
-- **WHEN** no existe una entrada para la petición
-- **THEN** el servicio invoca al proveedor una sola vez, valida y almacena el resultado normalizado y lo devuelve
+- **WHEN** llega una descripción con palabras distintas pero de la misma intención que una entrada vigente del mismo bucket, con similitud sobre el umbral
+- **THEN** el servicio devuelve la estimación almacenada sin invocar al proveedor
+
+#### Scenario: Hit entre idiomas
+
+- **WHEN** una descripción en otro idioma expresa la misma intención que una entrada vigente del mismo bucket y supera el umbral
+- **THEN** el servicio devuelve la estimación almacenada sin invocar al proveedor
+
+#### Scenario: Miss por similitud insuficiente
+
+- **WHEN** la mejor coincidencia dentro del bucket queda por debajo del umbral configurado
+- **THEN** el servicio invoca al proveedor una sola vez, valida y almacena el resultado
+
+#### Scenario: Miss por bucket distinto
+
+- **WHEN** dos peticiones difieren en `output_format`, en la versión de la plantilla, en la versión del esquema, en la política de guardrails o en la lista ordenada de despliegues
+- **THEN** no comparten entrada y la segunda invoca al proveedor aunque las descripciones sean idénticas
 
 #### Scenario: Diferencias de espacios
 
 - **WHEN** la segunda petición repite `description` con espacios adicionales al inicio, al final o entre palabras
-- **THEN** se resuelve como un hit y no se invoca al proveedor
+- **THEN** se resuelve como un hit dentro del mismo bucket y no se invoca al proveedor
 
-#### Scenario: Transcripciones distintas
+#### Scenario: Cambio del modelo de embeddings
 
-- **WHEN** dos peticiones difieren en `description` o en los parámetros tipados, no solo en espacios
-- **THEN** producen claves distintas y la segunda no recibe la estimación de la primera
-
-#### Scenario: Cambio del contexto CAG
-
-- **WHEN** cambia el contenido de las plantillas, los ejemplos de referencia o la lista de despliegues configurados
-- **THEN** las peticiones posteriores generan claves nuevas y no reutilizan entradas anteriores
-
-#### Scenario: Cambio de versión del prompt
-
-- **WHEN** dos peticiones son idénticas salvo por la versión de la plantilla solicitada
-- **THEN** producen claves distintas aunque el texto renderizado fuera el mismo
-
-#### Scenario: Cambio del esquema de salida
-
-- **WHEN** cambia la versión del esquema de salida o el formato de respuesta declarado
-- **THEN** las peticiones posteriores producen claves nuevas y no reutilizan entradas generadas con otro esquema
+- **WHEN** cambia el modelo o la dimensión de los vectores entre despliegues
+- **THEN** las entradas indexadas con el modelo anterior dejan de ser alcanzables y la siguiente petición invoca al proveedor
 
 #### Scenario: Entrada caducada
 
 - **WHEN** una entrada supera el tiempo de vida configurado
 - **THEN** deja de servirse y la siguiente petición se comporta como un miss
 
+#### Scenario: Resultado rechazado o truncado
+
+- **WHEN** un resultado es rechazado por un guardrail de salida o su motivo de finalización indica truncamiento
+- **THEN** no se almacena ninguna entrada y una petición equivalente posterior vuelve a invocar al proveedor
+
 #### Scenario: Contrato anterior aislado
 
-- **WHEN** el cache contiene una entrada escrita con el contrato de texto anterior
-- **THEN** la petición actual la trata como miss y nunca la devuelve como resultado estructurado
+- **WHEN** el índice contiene una entrada escrita con un contrato de resultado anterior
+- **THEN** la petición actual la trata como miss y nunca la devuelve como resultado del contrato vigente
 
 ### Requirement: Hit sin coste ni capacidad
 
@@ -203,7 +208,7 @@ Una respuesta servida desde el cache DEBE (MUST) identificarse como tal mediante
 
 ### Requirement: Degradación ante fallo del cache
 
-El cache DEBE (MUST) ser opcional en el camino de la petición: si el almacén no responde, responde con error o supera el tiempo máximo de acceso, el servicio DEBE (MUST) registrar un aviso y continuar como un miss, sin hacer fallar la petición.
+El cache DEBE (MUST) ser opcional en el camino de la petición: si el almacén o el proveedor de embeddings no responde, responde con error o supera el tiempo máximo de acceso, el servicio DEBE (MUST) registrar un aviso y continuar como un miss, sin hacer fallar la petición.
 
 #### Scenario: Almacén no disponible
 
@@ -215,9 +220,19 @@ El cache DEBE (MUST) ser opcional en el camino de la petición: si el almacén n
 - **WHEN** el almacén de cache supera el tiempo máximo de acceso configurado
 - **THEN** la petición deja de esperar, se comporta como un miss y no supera el presupuesto de tiempo por la espera del cache
 
+#### Scenario: Proveedor de embeddings no disponible
+
+- **WHEN** el proveedor de embeddings falla al consultar o al guardar
+- **THEN** la petición se atiende llamando al proveedor de LLM, se registra el aviso y termina con éxito
+
+#### Scenario: Proveedor de embeddings lento
+
+- **WHEN** el proveedor de embeddings supera su tiempo máximo configurado
+- **THEN** la petición deja de esperar, se comporta como un miss y no supera el presupuesto de tiempo por esa espera
+
 ### Requirement: Validación de configuración al arranque
 
-El servicio DEBE (MUST) impedir el arranque si el modelo configurado no incluye el proveedor, si falta la clave del proveedor de algún despliegue configurado, si algún tiempo máximo, número de reintentos o límite de concurrencia no es válido, o si algún despliegue no puede recibir el esquema de salida estructurado.
+El servicio DEBE (MUST) impedir el arranque si el modelo configurado no incluye el proveedor, si falta la clave del proveedor de algún despliegue configurado, si algún tiempo máximo, número de reintentos o límite de concurrencia no es válido, si algún despliegue no puede recibir el esquema de salida estructurado, o si el modelo de embeddings no incluye un proveedor soportado, falta su clave, el umbral de distancia no es válido o el tiempo máximo de embedding no es positivo.
 
 #### Scenario: Modelo sin proveedor
 
@@ -236,8 +251,23 @@ El servicio DEBE (MUST) impedir el arranque si el modelo configurado no incluye 
 
 #### Scenario: Despliegue sin soporte de esquema
 
-- **WHEN** un despliegue configurado no admite el parámetro que transporta el esquema
-- **THEN** el arranque falla con un error explícito que nombra el despliegue, sin degradar la salida a texto
+- **WHEN** un despliegue configurado no admite el envío del esquema
+- **THEN** el arranque falla con un error explícito que identifica el despliegue, sin esperar a la primera petición
+
+#### Scenario: Modelo de embeddings sin proveedor
+
+- **WHEN** el modelo de embeddings no incluye el prefijo de un proveedor soportado
+- **THEN** el arranque falla con un error de configuración explícito
+
+#### Scenario: Falta la clave del proveedor de embeddings
+
+- **WHEN** el cache está habilitado y falta la clave del proveedor de embeddings configurado
+- **THEN** el arranque falla con un error de configuración explícito
+
+#### Scenario: Umbral o tiempo de embedding inválido
+
+- **WHEN** el umbral de distancia del cache o el tiempo máximo de embedding tiene un valor no válido
+- **THEN** el arranque falla con un error de configuración explícito
 
 ### Requirement: Invocación en streaming por nombre lógico
 
@@ -365,7 +395,7 @@ Toda respuesta del proveedor DEBE (MUST) registrarse con su `finish_reason`, tan
 
 ### Requirement: Trazabilidad de la ruta de la llamada
 
-El log DEBE (MUST) permitir reconstruir la ruta de cada invocación: despliegue intentado, proveedor real de cada intento, número de reintentos realizados, si hubo fallback, y latencia de cada fase -- consulta de cache, llamada al proveedor y duración total. En un hit de cache NO DEBE (MUST NOT) registrarse una fase de proveedor.
+El log DEBE (MUST) permitir reconstruir la ruta de cada invocación: despliegue intentado, proveedor real de cada intento, número de reintentos realizados, si hubo fallback, latencia de cada fase -- consulta de cache, generación del vector, llamada al proveedor y duración total -- y, en un hit, la similitud y el bucket del vecino. En un hit de cache NO DEBE (MUST NOT) registrarse una fase de proveedor.
 
 #### Scenario: Éxito sin fallback
 
@@ -384,8 +414,8 @@ El log DEBE (MUST) permitir reconstruir la ruta de cada invocación: despliegue 
 
 #### Scenario: Respuesta servida desde cache
 
-- **WHEN** la petición se resuelve desde la cache
-- **THEN** el log incluye latencia de cache y duración total, y no incluye fase de llamada al proveedor
+- **WHEN** la petición se resuelve desde el cache
+- **THEN** el log incluye latencia de cache y de embedding, similitud, bucket y duración total, y no incluye fase de llamada al proveedor
 
 ### Requirement: Exactitud del proveedor en el registro de fallos
 
@@ -446,22 +476,22 @@ La taxonomía normalizada DEBE (MUST) incluir una categoría específica para un
 
 ### Requirement: Aislamiento de cache por política de guardrails
 
-La entrada canónica de la clave de cache definida en «Cache exacto de estimaciones» DEBE (MUST) incluir una versión de política de guardrails formada por el modo, los umbrales, la versión de la plantilla y la versión del modelo de moderación. Un cambio en cualquiera de esos valores DEBE (MUST) producir claves nuevas y dejar inalcanzables las respuestas derivadas con decisiones anteriores. Solo resultados que hayan superado todas las capas activas y no estén truncados DEBEN (MUST) almacenarse; un resultado rechazado por un guardrail NO DEBE (MUST NOT) almacenarse.
+El bucket determinista del cache semántico definido en «Cache semántico de estimaciones» DEBE (MUST) incluir una versión de política de guardrails formada por el modo, los umbrales, la versión de la plantilla y la versión del modelo de moderación. Un cambio en cualquiera de esos valores DEBE (MUST) producir un bucket nuevo y dejar inalcanzables las respuestas derivadas con decisiones anteriores. Solo resultados que hayan superado todas las capas activas y no estén truncados DEBEN (MUST) almacenarse; un resultado rechazado por un guardrail NO DEBE (MUST NOT) almacenarse.
 
 #### Scenario: Cambio de modo o umbrales
 
 - **WHEN** cambia el modo de los guardrails o cualquiera de sus umbrales
-- **THEN** las peticiones posteriores producen claves nuevas y no reciben respuestas generadas con la política anterior
+- **THEN** las peticiones posteriores producen buckets nuevos y no reciben respuestas generadas con la política anterior
 
 #### Scenario: Recalibración del modelo de moderación
 
 - **WHEN** cambia la versión del modelo de moderación externa
-- **THEN** la versión de política y la clave de cache cambian aunque el resto de parámetros sean idénticos
+- **THEN** la versión de política y el bucket cambian aunque el resto de parámetros sean idénticos
 
 #### Scenario: Resultado rechazado no cacheado
 
 - **WHEN** un guardrail de salida rechaza un resultado
-- **THEN** no se escribe ninguna entrada de cache y una petición idéntica posterior vuelve a invocar al proveedor
+- **THEN** no se escribe ninguna entrada de cache y una petición equivalente posterior vuelve a invocar al proveedor
 
 #### Scenario: Resultado seguro cacheado
 
@@ -491,3 +521,27 @@ Los validadores semánticos de salida DEBEN (MUST) ejecutarse dentro del mismo b
 
 - **WHEN** se registran los reintentos semánticos
 - **THEN** el log incluye categoría y número de intento, sin resumen, supuestos, nombres de fase ni fragmentos de `description`
+
+### Requirement: Registro discriminado de reintentos por validación
+
+Cuando un intento falla por validación estructurada y quedan intentos disponibles, el evento de registro DEBE (MUST) identificar la causa concreta —desajuste de semanas, desajuste de costes, forma de fuera de alcance incompleta u otra causa de esquema— mediante valores numéricos y booleanos que no revelen el contenido. El evento DEBE (MUST) usar mensajes distintos para cada causa declarada, de modo que el registro permita diagnosticar el fallo sin leer la estimación rechazada. El registro NO DEBE (MUST NOT) incluir la `description` recibida, el resumen, los supuestos ni los nombres de fase. La huella del prompt y la clave de cache NO DEBEN (MUST NOT) cambiar como consecuencia de este registro.
+
+#### Scenario: Desajuste de semanas
+
+- **WHEN** la suma de semanas de las fases difiere de `total_duration_weeks` en más de una semana
+- **THEN** el evento de reintento incluye la suma observada y el total declarado, con un mensaje propio de causa de semanas, distinto del de forma de fuera de alcance
+
+#### Scenario: Forma de fuera de alcance incompleta
+
+- **WHEN** el resultado declara totales a cero, fases vacías o confianza cero sin cumplir íntegramente el marcador de fuera de alcance
+- **THEN** el evento de reintento incluye el número de fases, la confianza y si el resumen estaba marcado, con un mensaje propio de forma incompleta
+
+#### Scenario: Registro sin contenido
+
+- **WHEN** se registran reintentos por validación, en JSON y en streaming
+- **THEN** el evento no contiene la descripción recibida, el resumen, los supuestos ni los nombres de fase del resultado rechazado
+
+#### Scenario: Huella estable
+
+- **WHEN** un reintento por validación añade campos numéricos al registro
+- **THEN** la huella del prompt y la clave de cache permanecen idénticas a las de la petición original

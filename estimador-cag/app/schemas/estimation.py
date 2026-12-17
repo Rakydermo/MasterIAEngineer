@@ -5,6 +5,34 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator, model_valida
 RESULT_SCHEMA_VERSION = "v1"
 OUT_OF_SCOPE_PREFIX = "Out of scope:"
 
+WEEKS_SUM_MISMATCH = "total_duration_weeks does not match the sum of the phases"
+COST_SUM_MISMATCH = "total_cost_eur does not match the sum of the phases"
+COST_ZERO_WITH_PHASES = "total_cost_eur is zero but phases have costs"
+INCOMPLETE_OUT_OF_SCOPE = "total_duration_weeks does not match the phases"
+
+
+class EstimationTotalsError(ValueError):
+    """Coherence failure carrying only numeric diagnostics, never content."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        cause: str,
+        weeks_sum: int,
+        total_weeks: int,
+        phases_count: int,
+        confidence_pct: int,
+        marked: bool,
+    ) -> None:
+        super().__init__(message)
+        self.cause = cause
+        self.weeks_sum = weeks_sum
+        self.total_weeks = total_weeks
+        self.phases_count = phases_count
+        self.confidence_pct = confidence_pct
+        self.marked = marked
+
 
 class ProjectType(StrEnum):
     MOBILE_APP = "mobile_app"
@@ -128,23 +156,37 @@ class EstimationResult(BaseModel):
         )
         if safe_shape:
             return self
+        weeks = sum(phase.duration_weeks for phase in self.phases)
+        diagnostics = {
+            "weeks_sum": weeks,
+            "total_weeks": self.total_duration_weeks,
+            "phases_count": len(self.phases),
+            "confidence_pct": self.confidence_pct,
+            "marked": marked,
+        }
         if (
             marked
             or self.confidence_pct == 0
             or not self.phases
             or self.total_duration_weeks == 0
         ):
-            raise ValueError("total_duration_weeks does not match the phases")
-
-        weeks = sum(phase.duration_weeks for phase in self.phases)
+            raise EstimationTotalsError(
+                INCOMPLETE_OUT_OF_SCOPE, cause="out_of_scope_shape", **diagnostics
+            )
         if abs(weeks - self.total_duration_weeks) > 1:
-            raise ValueError("total_duration_weeks does not match the phases")
+            raise EstimationTotalsError(
+                WEEKS_SUM_MISMATCH, cause="weeks_sum", **diagnostics
+            )
         cost = sum(phase.cost_eur for phase in self.phases)
         if self.total_cost_eur == 0:
             if any(phase.cost_eur for phase in self.phases):
-                raise ValueError("total_cost_eur is zero but phases have costs")
+                raise EstimationTotalsError(
+                    COST_ZERO_WITH_PHASES, cause="cost_zero", **diagnostics
+                )
         elif abs(cost - self.total_cost_eur) / self.total_cost_eur > 0.05:
-            raise ValueError("total_cost_eur does not match the phases")
+            raise EstimationTotalsError(
+                COST_SUM_MISMATCH, cause="cost_sum", **diagnostics
+            )
         return self
 
 

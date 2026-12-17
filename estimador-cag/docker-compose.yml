@@ -1,9 +1,8 @@
-version: '3.9'
 services:
   app:
     build: .
     ports:
-      - '8000:8000'
+      - '8080:8000'
     environment:
       ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY}
       OPENAI_API_KEY: ${OPENAI_API_KEY}
@@ -15,13 +14,23 @@ services:
       REDIS_URL: ${REDIS_URL:-redis://redis:6379/0}
       CACHE_TTL_S: ${CACHE_TTL_S:-86400}
       CACHE_TIMEOUT_MS: ${CACHE_TIMEOUT_MS:-100}
+      EMBEDDING_MODEL: ${EMBEDDING_MODEL:-voyage/voyage-4-lite}
+      VOYAGE_API_KEY: ${VOYAGE_API_KEY}
+      SEMANTIC_CACHE_MODE: ${SEMANTIC_CACHE_MODE:-log_only}
+      SEMANTIC_CACHE_DISTANCE_THRESHOLD: ${SEMANTIC_CACHE_DISTANCE_THRESHOLD:-0.08}
     depends_on:
       - redis
     volumes:
       - .:/app
 
   redis:
-    image: redis:7-alpine
+    image: redis:8
     command: ['redis-server', '--maxmemory-policy', 'allkeys-lru']
     ports:
       - '6379:6379'
+  redis-insight:
+    image: redis/redisinsight:latest
+    ports:
+      - '5540:5540'
+    depends_on:
+      - redis

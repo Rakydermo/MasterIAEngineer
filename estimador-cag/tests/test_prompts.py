@@ -47,7 +47,7 @@ def test_v3_golden_render() -> None:
     )
     assert (
         hashlib.sha256(system.encode("utf-8")).hexdigest()
-        == "cf116e3f5b164ba4dd6f51bab40786c684ec02d9c3e6cd09a378c9fb787e9eaf"
+        == "04bd9f658d1a315e43a62e03e61ea6acb549b37d7b40e29dda06cade5b5a8d85"
     )
 
 

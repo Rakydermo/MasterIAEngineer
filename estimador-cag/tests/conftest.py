@@ -31,6 +31,15 @@ def disable_logger_caching(monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def fake_cache_embedding(monkeypatch):
+    """Keep semantic-cache tests hermetic: no Voyage call from the cache layer."""
+    from app.services import cache as cache_module
+    from tests.helpers import fake_embed
+
+    monkeypatch.setattr(cache_module, "embed_description", fake_embed)
+
+
+@pytest.fixture(autouse=True)
 def clear_settings_cache():
     """Evita que la caché de Settings filtre el entorno entre tests."""
     from app.config import get_settings

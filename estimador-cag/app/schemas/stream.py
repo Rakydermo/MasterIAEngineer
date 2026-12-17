@@ -35,7 +35,10 @@ ERROR_DETAILS: dict[ErrorCode, str] = {
     "capacity": "El servicio está saturado; reintenta más tarde",
     "upstream": "El proveedor del LLM no está disponible",
     "config": "Error de configuración del servicio LLM",
-    "invalid_output": "La estimación generada no cumple las reglas de coherencia",
+    "invalid_output": (
+        "La estimación generada no cumple las reglas de coherencia; revisa el resultado "
+        "y vuelve a intentarlo. Si se repite, comunica el request_id"
+    ),
     "input_rejected": "La descripción no cumple las reglas de contenido del servicio",
 }
 

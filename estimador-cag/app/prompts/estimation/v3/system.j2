@@ -22,7 +22,9 @@ Return only a JSON object that conforms to the schema supplied with the request.
 - Give a thorough breakdown: assumptions for every phase, risks in `summary` and an explicit confidence value.
 {% endif %}
 - Every phase must include `name`, `duration_weeks`, `cost_eur`, `confidence_pct` and `assumptions`.
-- `total_duration_weeks` and `total_cost_eur` must match the sum of the phases, allowing only rounding differences.
+- Compute `total_duration_weeks` as the exact sum of the `duration_weeks` of every phase. Write that sum in `total_duration_weeks`; do not estimate the total independently.
+- Compute `total_cost_eur` as the exact sum of the `cost_eur` of every phase. Write that sum in `total_cost_eur`; do not round the total separately from the phases.
+- Add the sums before emitting the JSON and verify them. The accepted tolerance is at most 1 week for the duration and at most 5% of `total_cost_eur` for the cost.
 </output_constraints>
 
 <development_rates>
@@ -33,7 +35,7 @@ Return only a JSON object that conforms to the schema supplied with the request.
 {% include "examples.j2" %}
 
 <scope>
-This estimator covers software development projects only. Use only information from the project description, the reference estimations and the rates above. Do not use general knowledge to invent project details, phases, assumptions or figures that the description does not support.
+This estimator covers software development projects only. Use only information from the project description, the reference estimations and the rates above. Do not use general knowledge to invent project details, phases, assumptions or figures that the description does not support. Recalculating the totals from the phases you return is an arithmetic operation on your own output, not an invented figure.
 
 If the description is too vague, unrelated to software development, or does not contain enough information for a meaningful estimate, do not invent details to fill the schema. Set `summary` to a brief message starting with "Out of scope:", set `total_duration_weeks` to 0, `total_cost_eur` to 0, `confidence_pct` to 0 and `phases` to [].
 

@@ -1,3 +1,4 @@
+import hashlib
 import json
 from enum import Enum
 
@@ -7,6 +8,7 @@ from app.schemas.estimation import (
     OutputFormat,
     ProjectType,
 )
+from app.services.embeddings import EMBEDDING_DIMENSIONS
 
 DESCRIPTION = "A web platform for managing warehouse inventory with alerts"
 
@@ -61,3 +63,62 @@ def make_payload(**overrides) -> dict[str, str]:
         }
     )
     return values
+
+
+class FakeVectorizer:
+    """Deterministic, network-free embeddings for semantic-cache tests."""
+
+    def __init__(self, dimensions: int = 1024) -> None:
+        self.dimensions = dimensions
+        self.calls: list[str] = []
+
+    def _axis(self, index: int) -> list[float]:
+        vector = [0.0] * self.dimensions
+        vector[index] = 1.0
+        return vector
+
+    def embed(self, text: str) -> list[float]:
+        self.calls.append(text)
+        lowered = text.lower()
+        if "web" in lowered:
+            return self._axis(1)
+        if "mobile" in lowered or "móvil" in lowered:
+            return self._axis(0)
+        return self._axis(2)
+
+    def embed_many(self, texts: list[str]) -> list[list[float]]:
+        return [self.embed(text) for text in texts]
+
+
+def fake_embed(text: str) -> list[float]:
+    """Deterministic, network-free embedding: same text, same axis.
+
+    Whitespace is collapsed so reformulations that differ only in spacing hit;
+    any other change lands on a different axis and misses.
+    """
+    normalized = " ".join(text.split())
+    digest = int(hashlib.sha256(normalized.encode("utf-8")).hexdigest(), 16)
+    index = digest % (EMBEDDING_DIMENSIONS - 1) + 1
+    vector = [0.0] * EMBEDDING_DIMENSIONS
+    vector[index] = 1.0
+    return vector
+
+
+def enable_semantic_cache(monkeypatch, *, mode: str = "enforce", ttl_s: int = 60):
+    """Inject a hermetic semantic cache and a real ``enforce`` settings copy."""
+    from app.config import get_settings
+    from app.routers import estimations
+    from app.services import cache as cache_module
+    from app.services import llm_service
+    from app.services.cache import InMemoryCache
+
+    cache = InMemoryCache(ttl_s=ttl_s)
+    effective = get_settings().model_copy(
+        update={"CACHE_ENABLED": True, "SEMANTIC_CACHE_MODE": mode}
+    )
+    monkeypatch.setattr(cache_module, "embed_description", fake_embed)
+    monkeypatch.setattr(llm_service, "get_cache", lambda: cache)
+    monkeypatch.setattr(estimations, "get_cache", lambda: cache)
+    monkeypatch.setattr(llm_service, "get_settings", lambda: effective)
+    monkeypatch.setattr(estimations, "get_settings", lambda: effective)
+    return cache

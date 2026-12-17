@@ -7,8 +7,8 @@ from app.config import get_settings
 from app.prompts.loader import DEFAULT_PROMPT_VERSION
 from app.schemas.stream import DoneEvent
 from app.services import llm_service
-from app.services.cache import InMemoryCache, build_cache_key
-from tests.helpers import VALID_RESULT, VALID_RESULT_JSON, make_request
+from app.services.cache import InMemoryCache, build_bucket_key
+from tests.helpers import VALID_RESULT, VALID_RESULT_JSON, fake_embed, make_request
 
 REQUEST = make_request()
 
@@ -40,19 +40,21 @@ def test_generate_reports_duration_without_storing_it_in_the_cache(monkeypatch) 
     monkeypatch.setattr(llm_service, "get_cache", lambda: cache)
 
     result = llm_service.generate_estimation(REQUEST)
-    key = build_cache_key(
-        llm_service._messages_for(REQUEST),
+    settings = get_settings()
+    bucket = build_bucket_key(
+        REQUEST,
         llm_service.MAX_TOKENS,
         llm_service.TEMPERATURE,
-        get_settings().configured_models(),
+        settings.configured_models(),
         DEFAULT_PROMPT_VERSION,
+        settings,
     )
-    entry = cache.get(key)
+    hit = cache.lookup(REQUEST.description, bucket, fake_embed(REQUEST.description))
 
     assert isinstance(result["duration_ms"], float)
     assert result["duration_ms"] >= 0
-    assert entry is not None
-    assert "duration_ms" not in entry
+    assert hit is not None
+    assert "duration_ms" not in hit.payload
 
 
 def test_stream_done_carries_result_and_prompt_version(monkeypatch) -> None:

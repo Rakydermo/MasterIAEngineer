@@ -20,7 +20,7 @@ from app.schemas.stream import (
     StreamEvent,
     StreamMeta,
 )
-from app.services.cache import Cache, build_cache_key, get_cache
+from app.services.cache import Cache, build_bucket_key, get_cache, semantic_lookup
 from app.services.guardrails import guardrail_policy_version
 from app.services.llm_service import (
     MAX_TOKENS,
@@ -34,10 +34,11 @@ from app.services.llm_service import (
     LLMTimeoutError,
     LLMUpstreamError,
     _cache_hit,
-    _cache_lookup,
     _get_semaphore,
+    _log_observed_hit,
     _messages_for,
     _route_fields,
+    _serves_hit,
     _translate_error,
     check_input_guardrails,
     generate_estimation,
@@ -136,7 +137,7 @@ class StreamPreflight:
     settings: Settings
     messages: list[dict[str, str]]
     cache: Cache | None
-    cache_key: str | None
+    bucket: str | None
     cached: dict[str, Any] | None = None
     iterator: Iterator[StreamEvent] | None = None
     first_event: StreamEvent | None = None
@@ -153,13 +154,14 @@ def stream_preflight(request: EstimationRequest) -> StreamPreflight:
         raise _http_error(exc) from exc
     messages = _messages_for(request)
     cache = get_cache()
-    cache_key = (
-        build_cache_key(
-            messages,
+    bucket = (
+        build_bucket_key(
+            request,
             MAX_TOKENS,
             TEMPERATURE,
             settings.configured_models(),
             DEFAULT_PROMPT_VERSION,
+            settings,
             guardrail_policy_version=guardrail_policy_version(
                 settings, DEFAULT_PROMPT_VERSION
             ),
@@ -167,22 +169,22 @@ def stream_preflight(request: EstimationRequest) -> StreamPreflight:
         if cache is not None
         else None
     )
+    lookup = (
+        semantic_lookup(cache, request.description, bucket) if bucket is not None else None
+    )
 
-    cache_lookup_ms: float | None = None
-    if cache is not None and cache_key is not None:
-        cache_started = time.perf_counter()
-        cached = _cache_lookup(cache, cache_key)
-        cache_lookup_ms = round((time.perf_counter() - cache_started) * 1000, 1)
-        if cached is not None:
+    if lookup is not None and lookup.hit is not None:
+        if _serves_hit(lookup.hit, settings):
             return StreamPreflight(
                 request_id=request_id,
                 started=started,
                 settings=settings,
                 messages=messages,
                 cache=cache,
-                cache_key=cache_key,
-                cached=_cache_hit(cached, cache_key, started, cache_lookup_ms),
+                bucket=bucket,
+                cached=_cache_hit(lookup.hit, bucket, started, lookup),
             )
+        _log_observed_hit(lookup.hit, bucket, lookup, started)
 
     semaphore = _get_semaphore()
     if not semaphore.acquire(blocking=False):
@@ -193,12 +195,15 @@ def stream_preflight(request: EstimationRequest) -> StreamPreflight:
         messages,
         settings,
         cache,
-        cache_key,
+        bucket,
         semaphore,
         request_id,
-        cache_lookup_ms,
-        started,
-        DEFAULT_PROMPT_VERSION,
+        description=request.description,
+        vector=lookup.vector if lookup is not None else None,
+        cache_lookup_ms=lookup.lookup_ms if lookup is not None else None,
+        embedding_ms=lookup.embedding_ms if lookup is not None else None,
+        started=started,
+        prompt_version=DEFAULT_PROMPT_VERSION,
     )
     try:
         first_event = next(iterator)
@@ -228,7 +233,7 @@ def stream_preflight(request: EstimationRequest) -> StreamPreflight:
         settings=settings,
         messages=messages,
         cache=cache,
-        cache_key=cache_key,
+        bucket=bucket,
         iterator=iterator,
         first_event=first_event,
     )
